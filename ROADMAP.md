@@ -190,3 +190,13 @@ Day and night, in both settings:
 - A tow cable so two rigs can pull a stranded third
 - Survey drones: a consumable that scans a radius and marks ore for a few seconds
 - A rig-painting garage with live previews (the paint colors already exist as textures)
+
+## Code review (2026-11-15)
+
+A short, partial read of the code (mostly server and network paths), not a full audit.
+Fixes are in the code but were not yet committed or shipped when this was written.
+
+- [x] A request for a malformed path (`/%E0` or `//`) threw inside the request handler and stopped the server. It now answers 400.
+- [x] Player sockets had no `error` listener, so an oversized or malformed frame stopped the server. Listener added.
+- [x] A rescue (`aid` in `server/game.ts`) only compared coordinates, so it could reach a rig inside its private Hearth arena, or out of one, and collect the fee. It is now refused if either rig is in an arena.
+- [ ] `profile()` has no rate limit beyond the per-socket bucket: a client flipping between two names causes a database write and a broadcast to everyone on each message.

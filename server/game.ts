@@ -449,7 +449,8 @@ export class Game {
   private aid(c: Client, id: unknown): void {
     if (typeof id !== 'string') return;
     const other = this.byAccount.get(id);
-    if (!other?.player || other === c) return;
+    // Each Hearth arena is its own world, so a rig in one can't reach (or be reached from) anywhere else.
+    if (!other?.player || other === c || c.hearth || other.hearth) return;
     // The page checks the same rules before asking, so a refusal here is a race: say nothing.
     const r = aid(c.player!, other.player);
     if (!r.ok) return;
