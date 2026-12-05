@@ -20,7 +20,8 @@ const MAX_ONLINE = Number(process.env.MAX_ONLINE ?? 60);
 const WS_SOFT_BUF = 128 * 1024;
 const WS_HARD_BUF = 512 * 1024;
 const HELLO_TIMEOUT_MS = 10_000;
-const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+// Cloudflare Web Analytics injects its beacon at the edge: allow it to load and report.
+const CSP = "default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss: https://cloudflareinsights.com; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 const store = new Store(DB_FILE);
 const SEASON_DAYS = Number(process.env.SEASON_DAYS) > 0 ? Number(process.env.SEASON_DAYS) : 28;
