@@ -74,7 +74,7 @@ A rebuild drops everyone's connection for a few seconds. The page reconnects by 
 ## Backups
 
 ```sh
-0 4 * * * cd ~/permafrost && sg docker -c "docker compose exec -T permafrost node -e \"const {DatabaseSync}=require('node:sqlite');new DatabaseSync('/data/permafrost.db').exec(\\\"VACUUM INTO '/data/backup.db'\\\")\"" && sg docker -c "docker compose cp permafrost:/data/backup.db ~/permafrost-backups/permafrost-$(date +\%F).db"
+0 4 * * * cd ~/permafrost && sg docker -c "docker compose exec -T permafrost node -e \"const fs=require('node:fs'),{DatabaseSync}=require('node:sqlite');fs.rmSync('/data/backup.db',{force:true});new DatabaseSync('/data/permafrost.db').exec(\\\"VACUUM INTO '/data/backup.db'\\\")\"" && sg docker -c "docker compose cp permafrost:/data/backup.db ~/permafrost-backups/permafrost-$(date +\%F).db && docker compose exec -T permafrost rm -f /data/backup.db"
 ```
 
 ## Limits and notes

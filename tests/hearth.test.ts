@@ -342,6 +342,25 @@ describe('the Hearth', () => {
     expect(s.player.rig.x).toBe(main.spawn().x);
     expect(seen).toEqual(['hearth-enter', 'hearth-leave', 'hearth-enter', 'hearth-leave']);
   });
+
+  it('offline: refuses respawn while alive in the Hearth and detaches the arena env on close', () => {
+    const main = world();
+    const s = new LocalSession(main, veteran(main));
+    toGate(main, s.player);
+    expect(s.act({ a: 'enter' })).toEqual({ ok: true });
+    const arena = s.world;
+    expect(arena.kind).toBe('hearth');
+    expect(arena.onSet).toBeDefined();
+    // Respawn while neither wrecked nor stalled must be refused and keep the rig in the arena.
+    expect(s.act({ a: 'respawn' })).toEqual({ ok: false, why: 'state' });
+    expect(s.world).toBe(arena);
+    expect(s.hearth()).not.toBeNull();
+    // Closing the session detaches both the arena env and the main env.
+    s.close();
+    expect(arena.onSet).toBeUndefined();
+    expect(main.onSet).toBeUndefined();
+    expect(s.hearth()).toBeNull();
+  });
 });
 
 // ---------------------------------------------------------------- online

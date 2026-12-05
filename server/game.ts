@@ -9,7 +9,7 @@ import { applyAction, isAction, type ActResult, type Action } from '../src/sim/a
 import { Environment } from '../src/sim/env';
 import { atExit, atGate, enterHearth, hearthStep, leaveHearth, viewOf, winHearth, type HearthRun } from '../src/sim/hearth';
 import { pruneMarket, reviveMarket } from '../src/sim/market';
-import { newPlayer, type Player, type Rig } from '../src/sim/player';
+import { RIG_H, cargoCount, newPlayer, type Player, type Rig } from '../src/sim/player';
 import { revivePlayer } from '../src/sim/revive';
 import { STEP, noInput, rigDepth, step, type SimEvent } from '../src/sim/rig';
 import { aid } from '../src/sim/station';
@@ -32,6 +32,14 @@ const SAVE_EVERY_MS = 30_000;
 export const SEASON_MS = 28 * 86_400_000;
 /** The leaderboards are worked out at most this often. */
 const BOARDS_EVERY_MS = 3000;
+/** Profile updates are rate-limited to prevent synchronous DB write + broadcast spam. */
+const PROFILE_EVERY_MS = 2000;
+/** Per-IP sliding window for new account creation. */
+const ACCOUNT_WINDOW_MS = 3_600_000;
+const ACCOUNT_MAX_PER_IP = 12;
+const ACCOUNT_MAP_MAX = 4096;
+
+const isCritical = (m: ServerMsg): boolean => m.t !== 'snap' && m.t !== 'rigs' && m.t !== 'map' && m.t !== 'fx';
 
 /** What's kept about a finished season: the final boards, and every miner's numbers and ranks in BOARD_KEYS order. */
 interface SeasonFile {
@@ -45,7 +53,7 @@ function reviveFirsts(raw: unknown): First[] {
 }
 
 export interface Sock {
-  send(data: string): void;
+  send(data: string, critical?: boolean): void;
   close(code?: number, reason?: string): void;
 }
 
@@ -56,12 +64,17 @@ export class Client {
   player: Player | null = null;
   queue: [number, number][] = [];
   ack = 0;
+  /** Last processed client action id. */
+  actAck = 0;
   /** Simulation steps run for this player, for tests and stats. */
   steps = 0;
   budget = 0;
   lastInputAt = 0;
   chatAt = 0;
+  profileAt = -Infinity;
   meDirty = false;
+  /** True once this account has a persisted player row for the current season. */
+  hadSave = false;
   /** Stalled, and everyone has been told. Cleared once the rig has fuel again. */
   sos = false;
   sosAt = -Infinity;
@@ -76,7 +89,7 @@ export class Client {
 
   send(m: ServerMsg): void {
     try {
-      this.sock.send(JSON.stringify(m));
+      this.sock.send(JSON.stringify(m), isCritical(m));
     } catch {
       /* socket already gone */
     }
@@ -113,6 +126,10 @@ export class Game {
   private worldDirty = false;
   private lastSave = Date.now();
   private env!: Environment;
+  /** Per-IP timestamps of new account creations within ACCOUNT_WINDOW_MS. */
+  private createdByIp = new Map<string, number[]>();
+  /** Maximum new accounts allowed per IP per hour (configurable for tests). */
+  maxAccountsPerIp = ACCOUNT_MAX_PER_IP;
   now: () => number = Date.now;
 
   constructor(
@@ -193,6 +210,33 @@ export class Game {
     }
   }
 
+  private allowAccountCreate(ip: string): boolean {
+    const now = this.now();
+    const cutoff = now - ACCOUNT_WINDOW_MS;
+    const prev = this.createdByIp.get(ip);
+    const list = prev ? prev.filter((t) => t > cutoff) : [];
+    if (list.length >= this.maxAccountsPerIp) {
+      this.createdByIp.set(ip, list);
+      return false;
+    }
+    list.push(now);
+    // Refresh insertion order so eviction drops the stalest IPs first.
+    this.createdByIp.delete(ip);
+    this.createdByIp.set(ip, list);
+    if (this.createdByIp.size > ACCOUNT_MAP_MAX) {
+      for (const [k, ts] of this.createdByIp) {
+        if (ts.every((t) => t <= cutoff)) this.createdByIp.delete(k);
+        if (this.createdByIp.size <= ACCOUNT_MAP_MAX) break;
+      }
+      while (this.createdByIp.size > ACCOUNT_MAP_MAX) {
+        const oldest = this.createdByIp.keys().next().value;
+        if (oldest === undefined) break;
+        this.createdByIp.delete(oldest);
+      }
+    }
+    return true;
+  }
+
   private hello(c: Client, m: Extract<ClientMsg, { t: 'hello' }>): void {
     if (c.player) return;
     if (m.v !== PROTOCOL_VERSION) {
@@ -208,6 +252,11 @@ export class Game {
       return;
     }
     if (!acc) {
+      if (!this.allowAccountCreate(c.ip)) {
+        c.send({ t: 'error', code: 'full', msg: 'Too many new miners from your network. Try again later or use your code.' });
+        c.sock.close(4004, 'rate');
+        return;
+      }
       const created = this.store.create(cleanName(m.name) || `Miner ${100 + Math.floor(Math.random() * 900)}`, clampPaint(m.paint));
       acc = created.account;
       token = created.token;
@@ -229,8 +278,10 @@ export class Game {
     c.id = acc.id;
     c.name = acc.name;
     c.paint = acc.paint;
-    const recap = this.recapFor(acc.id);
-    const saved = this.store.loadPlayer(acc.id, this.worldId, this.season);
+    const prevSeason = this.store.playerSeason(acc.id, this.worldId);
+    const recap = prevSeason === this.season - 1 ? this.recapFor(acc.id) : null;
+    const saved = prevSeason === this.season ? this.store.loadPlayer(acc.id, this.worldId, this.season) : null;
+    c.hadSave = prevSeason !== null;
     const p = saved ? revivePlayer(this.world, saved) : newPlayer(this.world, c.name);
     p.name = c.name;
     // Stars belong to the account, so they come through a season reset.
@@ -278,6 +329,7 @@ export class Game {
     const p = c.player!;
     const ev: SimEvent[] = [];
     const res = this.apply(c, m.act, ev);
+    c.actAck = m.id;
     c.send({ t: 'res', id: m.id, res });
     if (ev.length) {
       c.send({ t: 'ev', e: ev });
@@ -378,7 +430,6 @@ export class Game {
 
   /** The season summary for a miner whose last rig here was in the season that just ended. */
   private recapFor(account: string): Recap | null {
-    if (this.store.playerSeason(account, this.worldId) !== this.season - 1) return null;
     const ranks = this.lastFile()?.ranks[account];
     if (!ranks) return null;
     const you = {} as Record<BoardKey, { v: number; rank: number }>;
@@ -405,7 +456,6 @@ export class Game {
     this.save();
     const entries = this.entries();
     const record: SeasonRecord = { ...standings(this.season, entries, this.firsts), ended };
-    this.store.saveSeason(this.worldId, this.season, ended, { record, ranks: allRanks(entries) } satisfies SeasonFile);
     const msg = `Season ${this.season} is over. A new map is ready.`;
     for (const c of [...this.clients]) {
       c.send({ t: 'error', code: 'season', msg });
@@ -413,7 +463,10 @@ export class Game {
       c.sock.close(4003, 'season');
     }
     this.occupiedAt = null;
-    this.store.rollWorld(this.worldId, this.nextSeed(), this.season + 1, ended);
+    this.store.transaction(() => {
+      this.store.saveSeason(this.worldId, this.season, ended, { record, ranks: allRanks(entries) } satisfies SeasonFile);
+      this.store.rollWorld(this.worldId, this.nextSeed(), this.season + 1, ended);
+    });
     this.open(this.store.world(this.worldId)!);
     console.log(`Season ${this.season} of ${this.worldId} began with seed ${this.world.seed}`);
   }
@@ -427,9 +480,12 @@ export class Game {
   }
 
   private profile(c: Client, name: unknown, paint: unknown): void {
+    const now = this.now();
+    if (now - c.profileAt < PROFILE_EVERY_MS) return;
     const n = cleanName(name) || c.name;
     const pt = clampPaint(paint);
     if (n === c.name && pt === c.paint) return;
+    c.profileAt = now;
     c.name = n;
     c.paint = pt;
     c.player!.name = n;
@@ -536,7 +592,7 @@ export class Game {
     }
 
     if (this.tickNo % 3 === 0) {
-      for (const c of this.clients) c.send({ t: 'snap', ack: c.ack, rig: c.player!.rig, cargo: c.player!.cargo, items: c.player!.items, stats: c.player!.stats, ...(c.hearth ? { h: viewOf(c.hearth) } : {}) });
+      for (const c of this.clients) c.send({ t: 'snap', ack: c.ack, actAck: c.actAck, rig: c.player!.rig, cargo: c.player!.cargo, items: c.player!.items, stats: c.player!.stats, ...(c.hearth ? { h: viewOf(c.hearth) } : {}) });
     }
     if (this.tickNo % 6 === 0) this.sendRigs();
     if (this.tickNo % 60 === 0) this.sendMap();
@@ -602,10 +658,11 @@ export class Game {
 
   private broadcast(m: ServerMsg, except?: Client): void {
     const data = JSON.stringify(m);
+    const critical = isCritical(m);
     for (const c of this.clients) {
       if (c === except) continue;
       try {
-        c.sock.send(data);
+        c.sock.send(data, critical);
       } catch {
         /* gone */
       }
@@ -628,28 +685,43 @@ export class Game {
     this.broadcast({ t: 'leave', id: c.id });
   }
 
+  /** True for a brand-new rig with no saved row and no progress yet, so quick connect/disconnect churn doesn't bloat the players table. */
+  private isUntouched(c: Client): boolean {
+    if (c.hadSave || !c.player || c.hearth) return false;
+    const p = c.player;
+    const s = p.stats;
+    if (s.dug || s.earned || s.trips || s.deepest || s.rescues || s.deaths || s.relics || s.hearths) return false;
+    if (p.cash || p.prestige || p.logs.length || p.seen.length || cargoCount(p)) return false;
+    for (const v of Object.values(p.upgrades)) if (v > 0) return false;
+    const sp = this.world.spawn();
+    return Math.abs(p.rig.x - sp.x) < 0.05 && Math.abs(p.rig.y - (sp.y - RIG_H / 2)) < 0.05;
+  }
+
   private savePlayer(c: Client): void {
-    if (!c.player) return;
+    if (!c.player || this.isUntouched(c)) return;
     const p = c.player;
     // A rig in the Hearth is saved back at the gate: the fight isn't kept.
     const back = c.hearth?.back;
     // Save where the dig started, so a reload never lands half inside rock.
     const state = back ? { ...p, rig: { ...p.rig, x: back.x, y: back.y, vx: 0, vy: 0, drill: null } } : p.rig.drill ? { ...p, rig: { ...p.rig, x: p.rig.drill.sx, y: p.rig.drill.sy, drill: null } } : p;
     this.store.savePlayer(c.id, this.worldId, this.season, state);
+    c.hadSave = true;
   }
 
   save(): void {
     this.lastSave = this.now();
-    if (this.occupiedAt !== null) this.store.savePlayed(this.worldId, this.dayClock());
-    if (this.worldDirty) {
-      this.store.saveWorld(this.worldId, this.world.diffs);
-      this.worldDirty = false;
-    }
-    if (this.extraDirty) {
-      if (this.world.market) pruneMarket(this.world.market, this.world.time);
-      this.store.saveExtra(this.worldId, { market: this.world.market, firsts: this.firsts });
-      this.extraDirty = false;
-    }
-    for (const c of this.clients) this.savePlayer(c);
+    this.store.transaction(() => {
+      if (this.occupiedAt !== null) this.store.savePlayed(this.worldId, this.dayClock());
+      if (this.worldDirty) {
+        this.store.saveWorld(this.worldId, this.world.diffs);
+        this.worldDirty = false;
+      }
+      if (this.extraDirty) {
+        if (this.world.market) pruneMarket(this.world.market, this.world.time);
+        this.store.saveExtra(this.worldId, { market: this.world.market, firsts: this.firsts });
+        this.extraDirty = false;
+      }
+      for (const c of this.clients) this.savePlayer(c);
+    });
   }
 }

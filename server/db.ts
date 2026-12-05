@@ -3,7 +3,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 
 export interface Account {
   id: string;
@@ -69,6 +69,26 @@ function parse(s: string | null | undefined): unknown {
 
 export class Store {
   private db: DatabaseSync;
+  private stmts: {
+    create: StatementSync;
+    byToken: StatementSync;
+    seen: StatementSync;
+    setPrestige: StatementSync;
+    profile: StatementSync;
+    world: StatementSync;
+    createWorld: StatementSync;
+    rollWorld: StatementSync;
+    saveExtra: StatementSync;
+    seasonPlayers: StatementSync;
+    playerSeason: StatementSync;
+    saveSeason: StatementSync;
+    seasonRecord: StatementSync;
+    savePlayed: StatementSync;
+    saveWorld: StatementSync;
+    loadPlayer: StatementSync;
+    savePlayer: StatementSync;
+    count: StatementSync;
+  };
 
   constructor(file: string) {
     if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -99,6 +119,7 @@ export class Store {
         updated INTEGER NOT NULL,
         PRIMARY KEY (account, world)
       );
+      CREATE INDEX IF NOT EXISTS idx_players_world_season ON players(world, season);
       CREATE TABLE IF NOT EXISTS seasons (
         world TEXT NOT NULL,
         season INTEGER NOT NULL,
@@ -115,33 +136,70 @@ export class Store {
     if (!acols.some((c) => c.name === 'prestige')) this.db.exec('ALTER TABLE accounts ADD COLUMN prestige INTEGER NOT NULL DEFAULT 0');
     // Added in v0.4.
     if (!cols.some((c) => c.name === 'extra')) this.db.exec('ALTER TABLE worlds ADD COLUMN extra TEXT');
+
+    this.stmts = {
+      create: this.db.prepare('INSERT INTO accounts (id, token_hash, name, paint, created, seen) VALUES (?, ?, ?, ?, ?, ?)'),
+      byToken: this.db.prepare('SELECT id, name, paint, prestige FROM accounts WHERE token_hash = ?'),
+      seen: this.db.prepare('UPDATE accounts SET seen = ? WHERE id = ?'),
+      setPrestige: this.db.prepare('UPDATE accounts SET prestige = ? WHERE id = ?'),
+      profile: this.db.prepare('UPDATE accounts SET name = ?, paint = ? WHERE id = ?'),
+      world: this.db.prepare('SELECT id, seed, width, season, started, played, diffs, extra FROM worlds WHERE id = ?'),
+      createWorld: this.db.prepare('INSERT INTO worlds (id, seed, width, season, started, diffs) VALUES (?, ?, ?, ?, ?, NULL)'),
+      rollWorld: this.db.prepare('UPDATE worlds SET seed = ?, season = ?, started = ?, played = 0, diffs = NULL, extra = NULL WHERE id = ?'),
+      saveExtra: this.db.prepare('UPDATE worlds SET extra = ? WHERE id = ?'),
+      seasonPlayers: this.db.prepare('SELECT p.account AS id, a.name AS name, p.state AS state FROM players p JOIN accounts a ON a.id = p.account WHERE p.world = ? AND p.season = ?'),
+      playerSeason: this.db.prepare('SELECT season FROM players WHERE account = ? AND world = ?'),
+      saveSeason: this.db.prepare('INSERT INTO seasons (world, season, ended, record) VALUES (?, ?, ?, ?) ON CONFLICT(world, season) DO UPDATE SET ended = excluded.ended, record = excluded.record'),
+      seasonRecord: this.db.prepare('SELECT record FROM seasons WHERE world = ? AND season = ?'),
+      savePlayed: this.db.prepare('UPDATE worlds SET played = ? WHERE id = ?'),
+      saveWorld: this.db.prepare('UPDATE worlds SET diffs = ? WHERE id = ?'),
+      loadPlayer: this.db.prepare('SELECT state, season FROM players WHERE account = ? AND world = ?'),
+      savePlayer: this.db.prepare('INSERT INTO players (account, world, season, state, updated) VALUES (?, ?, ?, ?, ?) ON CONFLICT(account, world) DO UPDATE SET season = excluded.season, state = excluded.state, updated = excluded.updated'),
+      count: this.db.prepare('SELECT COUNT(*) AS n FROM accounts'),
+    };
+  }
+
+  transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const out = fn();
+      this.db.exec('COMMIT');
+      return out;
+    } catch (e) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* already rolled back */
+      }
+      throw e;
+    }
   }
 
   create(name: string, paint: number): { account: Account; token: string } {
     const token = newToken();
     const id = randomBytes(5).toString('hex');
     const now = Date.now();
-    this.db.prepare('INSERT INTO accounts (id, token_hash, name, paint, created, seen) VALUES (?, ?, ?, ?, ?, ?)').run(id, hash(token), name, paint, now, now);
+    this.stmts.create.run(id, hash(token), name, paint, now, now);
     return { account: { id, name, paint, prestige: 0 }, token };
   }
 
   byToken(token: string): Account | null {
-    const row = this.db.prepare('SELECT id, name, paint, prestige FROM accounts WHERE token_hash = ?').get(hash(token)) as Account | undefined;
+    const row = this.stmts.byToken.get(hash(token)) as Account | undefined;
     if (!row) return null;
-    this.db.prepare('UPDATE accounts SET seen = ? WHERE id = ?').run(Date.now(), row.id);
+    this.stmts.seen.run(Date.now(), row.id);
     return { ...row };
   }
 
   setPrestige(id: string, prestige: number): void {
-    this.db.prepare('UPDATE accounts SET prestige = ? WHERE id = ?').run(prestige, id);
+    this.stmts.setPrestige.run(prestige, id);
   }
 
   profile(id: string, name: string, paint: number): void {
-    this.db.prepare('UPDATE accounts SET name = ?, paint = ? WHERE id = ?').run(name, paint, id);
+    this.stmts.profile.run(name, paint, id);
   }
 
   world(id: string): WorldRow | null {
-    const row = this.db.prepare('SELECT id, seed, width, season, started, played, diffs, extra FROM worlds WHERE id = ?').get(id) as
+    const row = this.stmts.world.get(id) as
       | { id: string; seed: number; width: number; season: number; started: number; played: number; diffs: Uint8Array | null; extra: string | null }
       | undefined;
     if (!row) return null;
@@ -150,54 +208,50 @@ export class Store {
 
   createWorld(id: string, seed: number, width: number, season = 1): WorldRow {
     const started = Date.now();
-    this.db.prepare('INSERT INTO worlds (id, seed, width, season, started, diffs) VALUES (?, ?, ?, ?, ?, NULL)').run(id, seed, width, season, started);
+    this.stmts.createWorld.run(id, seed, width, season, started);
     return { id, seed, width, season, started, played: 0, diffs: [], extra: null };
   }
 
   /** Start the next season: a new seed and an untouched map. Players' rows keep the old season number, so they start over. */
   rollWorld(id: string, seed: number, season: number, started: number): void {
-    this.db.prepare('UPDATE worlds SET seed = ?, season = ?, started = ?, played = 0, diffs = NULL, extra = NULL WHERE id = ?').run(seed, season, started, id);
+    this.stmts.rollWorld.run(seed, season, started, id);
   }
 
   saveExtra(id: string, extra: unknown): void {
-    this.db.prepare('UPDATE worlds SET extra = ? WHERE id = ?').run(JSON.stringify(extra), id);
+    this.stmts.saveExtra.run(JSON.stringify(extra), id);
   }
 
   /** Everyone with a rig in this world and season: account id, name and saved state. */
   seasonPlayers(world: string, season: number): { id: string; name: string; state: unknown }[] {
-    const rows = this.db
-      .prepare('SELECT p.account AS id, a.name AS name, p.state AS state FROM players p JOIN accounts a ON a.id = p.account WHERE p.world = ? AND p.season = ?')
-      .all(world, season) as { id: string; name: string; state: string }[];
+    const rows = this.stmts.seasonPlayers.all(world, season) as { id: string; name: string; state: string }[];
     return rows.map((r) => ({ id: r.id, name: r.name, state: parse(r.state) }));
   }
 
   /** The season an account last played in this world, if any. */
   playerSeason(account: string, world: string): number | null {
-    const row = this.db.prepare('SELECT season FROM players WHERE account = ? AND world = ?').get(account, world) as { season: number } | undefined;
+    const row = this.stmts.playerSeason.get(account, world) as { season: number } | undefined;
     return row ? row.season : null;
   }
 
   saveSeason(world: string, season: number, ended: number, record: unknown): void {
-    this.db
-      .prepare('INSERT INTO seasons (world, season, ended, record) VALUES (?, ?, ?, ?) ON CONFLICT(world, season) DO UPDATE SET ended = excluded.ended, record = excluded.record')
-      .run(world, season, ended, JSON.stringify(record));
+    this.stmts.saveSeason.run(world, season, ended, JSON.stringify(record));
   }
 
   seasonRecord(world: string, season: number): unknown | null {
-    const row = this.db.prepare('SELECT record FROM seasons WHERE world = ? AND season = ?').get(world, season) as { record: string } | undefined;
+    const row = this.stmts.seasonRecord.get(world, season) as { record: string } | undefined;
     return row ? parse(row.record) : null;
   }
 
   savePlayed(id: string, played: number): void {
-    this.db.prepare('UPDATE worlds SET played = ? WHERE id = ?').run(Math.round(played), id);
+    this.stmts.savePlayed.run(Math.round(played), id);
   }
 
   saveWorld(id: string, pairs: Iterable<[number, number]>): void {
-    this.db.prepare('UPDATE worlds SET diffs = ? WHERE id = ?').run(packDiffs(pairs), id);
+    this.stmts.saveWorld.run(packDiffs(pairs), id);
   }
 
   loadPlayer(account: string, world: string, season: number): unknown | null {
-    const row = this.db.prepare('SELECT state, season FROM players WHERE account = ? AND world = ?').get(account, world) as
+    const row = this.stmts.loadPlayer.get(account, world) as
       | { state: string; season: number }
       | undefined;
     if (!row || row.season !== season) return null;
@@ -209,13 +263,11 @@ export class Store {
   }
 
   savePlayer(account: string, world: string, season: number, state: unknown): void {
-    this.db
-      .prepare('INSERT INTO players (account, world, season, state, updated) VALUES (?, ?, ?, ?, ?) ON CONFLICT(account, world) DO UPDATE SET season = excluded.season, state = excluded.state, updated = excluded.updated')
-      .run(account, world, season, JSON.stringify(state), Date.now());
+    this.stmts.savePlayer.run(account, world, season, JSON.stringify(state), Date.now());
   }
 
   count(): number {
-    return (this.db.prepare('SELECT COUNT(*) AS n FROM accounts').get() as { n: number }).n;
+    return (this.stmts.count.get() as { n: number }).n;
   }
 
   close(): void {

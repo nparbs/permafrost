@@ -50,10 +50,11 @@ const ui = new UI(sfx, {
   },
   goOnline: (o) => void goOnline(o),
   leave: () => {
-    session.close();
     if (session instanceof LocalSession) saveSession(session);
-    ui.closePanel(false);
+    session.close();
+    session.paused = true;
     ui.showTitle(titleInfo());
+    ui.closePanel(false);
   },
   setPaint: (i) => {
     prefs.set('paint', String(i));
@@ -100,6 +101,7 @@ function use(s: GameSession): void {
   ui.bind(s);
   // Any cutscene belonged to the old session.
   cine = false;
+  dyingCause = null;
   queued = null;
   homeWarned = false;
   lastDay = 0;
@@ -155,6 +157,8 @@ function reshow(): void {
 
 /** A death or arrival scene is playing: the rig is out of the player's hands. */
 let cine = false;
+/** Cause of an in-progress death cutscene, so a rescue can cancel a 'fuel' give-up. */
+let dyingCause: HurtCause | null = null;
 /** A scene to start on the next frame, once the game scene is showing this session. */
 let queued: (() => void) | null = null;
 
@@ -193,6 +197,7 @@ function die(cause: HurtCause): void {
   const s = session;
   const p = s.player;
   cine = true;
+  dyingCause = cause;
   ui.closePanel(false);
   ui.closeChat();
   ui.setBusy(true);
@@ -200,9 +205,16 @@ function die(cause: HurtCause): void {
   s.paused = true;
   ui.showDeath(cause, rigDepth(p.rig), cargoCount(p), cargoValue(p, s.world));
   scene()!.playDeath(cause, () => {
-    if (session !== s) return;
-    s.act({ a: 'respawn' });
+    if (session !== s || !cine) return;
+    dyingCause = null;
     ui.hideDeath();
+    const res = s.act({ a: 'respawn' });
+    if (!res.ok) {
+      cine = false;
+      ui.setBusy(false);
+      s.paused = false;
+      return;
+    }
     arrive('respawn');
   });
 }
@@ -287,9 +299,14 @@ async function reconnect(reason: string): Promise<void> {
   for (const wait of [800, 2000, 4000]) {
     ui.toast('Reconnecting…', 'warn', wait);
     await new Promise((r) => setTimeout(r, wait));
-    if (session !== old) break; // the player went somewhere else meanwhile
+    if (session !== old || ui.titleOpen) break; // the player went somewhere else meanwhile
     try {
       const s = await join({ paint: paintPref() });
+      if (session !== old || ui.titleOpen) {
+        s.close();
+        retrying = false;
+        return;
+      }
       use(s);
       play();
       ui.toast('Reconnected.', 'good');
@@ -300,10 +317,12 @@ async function reconnect(reason: string): Promise<void> {
     }
   }
   retrying = false;
-  if (session === old) ui.showDisconnected(reason, () => {
-    ui.closePanel(false);
-    void reconnect(reason);
-  });
+  if (session === old && !ui.titleOpen) {
+    ui.showDisconnected(reason, () => {
+      ui.closePanel(false);
+      void reconnect(reason);
+    });
+  }
 }
 
 let lastSave = 0;
@@ -514,6 +533,14 @@ function onEvent(e: SessionEvent): void {
       } else if (e.role === 'helped') {
         sfx.buy();
         ui.closeIf('stall');
+        if (cine && dyingCause === 'fuel') {
+          cine = false;
+          dyingCause = null;
+          scene()?.cancelCutscene();
+          ui.hideDeath();
+          ui.setBusy(false);
+          session.paused = false;
+        }
         ui.toast(`${esc(e.byName)} refuelled you for ${money(e.fee)}. Your ore is still on board.`, 'good', 3600);
       } else {
         ui.toast(`${esc(e.byName)} refuelled ${esc(e.toName)}.`, '', 2200);
@@ -590,14 +617,14 @@ function onEvent(e: SessionEvent): void {
       if (!e.mine) sfx.click();
       break;
     case 'peer-join':
-      ui.toast(`${e.name} arrived at Rime Station`, '', 1800);
+      ui.toast(`${esc(e.name)} arrived at Rime Station`, '', 1800);
       break;
     case 'peer-leave':
-      ui.toast(`${e.name} headed home`, '', 1800);
+      ui.toast(`${esc(e.name)} headed home`, '', 1800);
       break;
     case 'disconnected':
       if (!session.online || ui.titleOpen) break;
-      if (/^Season \d+ is over/.test(e.reason)) ui.toast(`${e.reason} Flying you in.`, 'good', 5000);
+      if (/^Season \d+ is over/.test(e.reason)) ui.toast(`${esc(e.reason)} Flying you in.`, 'good', 5000);
       if (/another screen|new version|code/i.test(e.reason)) {
         ui.showDisconnected(e.reason, () => {
           ui.closePanel(false);

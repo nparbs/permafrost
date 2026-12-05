@@ -17,6 +17,10 @@ const ALLOWED = (process.env.ALLOWED_ORIGINS ?? '').split(',').map((s) => s.trim
 const IP_HEADER = (process.env.CLIENT_IP_HEADER ?? '').toLowerCase();
 const MAX_PER_IP = 6;
 const MAX_ONLINE = Number(process.env.MAX_ONLINE ?? 60);
+const WS_SOFT_BUF = 128 * 1024;
+const WS_HARD_BUF = 512 * 1024;
+const HELLO_TIMEOUT_MS = 10_000;
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 const store = new Store(DB_FILE);
 const SEASON_DAYS = Number(process.env.SEASON_DAYS) > 0 ? Number(process.env.SEASON_DAYS) : 28;
@@ -60,10 +64,20 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse): void 
       'content-length': st.size,
       'cache-control': hashed ? 'public, max-age=31536000, immutable' : 'no-cache',
       'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY',
       'referrer-policy': 'same-origin',
+      'content-security-policy': CSP,
     });
     if (req.method === 'HEAD') res.end();
-    else fs.createReadStream(file).pipe(res);
+    else {
+      const stream = fs.createReadStream(file);
+      stream.on('error', () => {
+        if (!res.headersSent) res.writeHead(500).end();
+        else res.destroy();
+      });
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
+    }
   });
 }
 
@@ -98,14 +112,28 @@ server.on('upgrade', (req, socket, head) => {
   }
   const origin = req.headers.origin ?? '';
   const ip = clientIp(req);
-  if (pathname !== '/ws' ||(ALLOWED.length && !ALLOWED.includes(origin)) || (perIp.get(ip) ?? 0) >= MAX_PER_IP || game.online >= MAX_ONLINE) {
+  if (pathname !== '/ws' || (ALLOWED.length && !ALLOWED.includes(origin)) || (perIp.get(ip) ?? 0) >= MAX_PER_IP || wss.clients.size >= MAX_ONLINE || game.online >= MAX_ONLINE) {
     socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
     socket.destroy();
     return;
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
     perIp.set(ip, (perIp.get(ip) ?? 0) + 1);
-    const c = new Client({ send: (d) => ws.send(d), close: (code, reason) => ws.close(code, reason) }, ip);
+    const c = new Client(
+      {
+        send: (d, critical = true) => {
+          if (ws.readyState !== ws.OPEN) return;
+          if (ws.bufferedAmount > WS_HARD_BUF) {
+            ws.terminate();
+            return;
+          }
+          if (!critical && ws.bufferedAmount > WS_SOFT_BUF) return;
+          ws.send(d);
+        },
+        close: (code, reason) => ws.close(code, reason),
+      },
+      ip,
+    );
     // Token bucket: inputs arrive about 30 times a second; floods get cut off.
     let tokens = 120;
     let last = Date.now();
@@ -113,6 +141,9 @@ server.on('upgrade', (req, socket, head) => {
     ws.on('pong', () => (alive = true));
     // Without a listener, a protocol error (oversized or malformed frame) is thrown and stops the server.
     ws.on('error', (e) => console.warn('ws error', ip, e.message));
+    let helloTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (!c.player) ws.close(4005, 'timeout');
+    }, HELLO_TIMEOUT_MS);
     const ping = setInterval(() => {
       if (!alive) return ws.terminate();
       alive = false;
@@ -138,8 +169,16 @@ server.on('upgrade', (req, socket, head) => {
       } catch (e) {
         console.error('handler error', e);
       }
+      if (helloTimer && c.player) {
+        clearTimeout(helloTimer);
+        helloTimer = null;
+      }
     });
     ws.on('close', () => {
+      if (helloTimer) {
+        clearTimeout(helloTimer);
+        helloTimer = null;
+      }
       clearInterval(ping);
       const n = (perIp.get(ip) ?? 1) - 1;
       if (n > 0) perIp.set(ip, n);

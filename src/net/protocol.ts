@@ -115,7 +115,7 @@ export type ServerMsg =
   | { t: 'welcome'; v: number; token: string; you: PeerInfo; world: WorldInfo; player: Player; peers: PeerInfo[]; online: number; now: number; recap?: Recap }
   /** Your rig as the server has it after input `ack`. Items are here because an empty tank burns a Fuel Cell. */
   /** `h` is there while your rig is in the Hearth arena: the state of the fight. */
-  | { t: 'snap'; ack: number; rig: Rig; cargo: Record<string, number>; items: Player['items']; stats: PlayerStats; h?: HearthView }
+  | { t: 'snap'; ack: number; actAck?: number; rig: Rig; cargo: Record<string, number>; items: Player['items']; stats: PlayerStats; h?: HearthView }
   /** Your full state, after anything changes your cash, upgrades or items. */
   | { t: 'me'; player: Player }
   | { t: 'res'; id: number; res: ActResult }
