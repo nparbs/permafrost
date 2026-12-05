@@ -33,6 +33,8 @@ const FX_PASS = new Set<SimEvent['t']>(['loose', 'fall', 'crash', 'thump', 'pour
 
 /** Past this many unanswered ticks (4 s) we stop predicting and wait for the server. */
 const MAX_UNACKED = 240;
+/** An optimistic action with no reply after this long stops holding back snapshots. */
+const OPT_TIMEOUT_MS = 3000;
 
 export class NetSession implements GameSession {
   readonly online = true;
@@ -63,7 +65,7 @@ export class NetSession implements GameSession {
   private actId = 0;
   private acts = new Map<number, Action>();
   /** In-flight actions that mutated local player state optimistically, so stale snaps don't revert them. */
-  private optActs = new Set<number>();
+  private optActs = new Map<number, number>();
   private offset = { x: 0, y: 0 };
   private closed = false;
   /** Everyone's last known spot from the server's once-a-second map message. */
@@ -202,7 +204,7 @@ export class NetSession implements GameSession {
         this.reconcile(m.ack, m);
         break;
       case 'me': {
-        if (this.optActs.size > 0) break;
+        if (this.inFlight()) break;
         const p = m.player;
         // Recorders we've just touched may not have reached the server's copy yet: keep them.
         const logs = [...new Set([...(p.logs ?? []), ...this.player.logs])];
@@ -341,7 +343,7 @@ export class NetSession implements GameSession {
     if (!!m.h !== !!this.arena) return;
     if (m.actAck !== undefined) this.optActs.delete(m.actAck);
     // An optimistic respawn or station action is still in flight: don't let an older snapshot revert it.
-    if (this.optActs.size > 0) return;
+    if (this.inFlight()) return;
     this.view = m.h ?? null;
     const r = this.player.rig;
     const before = { x: r.x + this.offset.x, y: r.y + this.offset.y };
@@ -403,10 +405,17 @@ export class NetSession implements GameSession {
     return res;
   }
 
+  /** True while an optimistic action awaits its reply. Entries older than OPT_TIMEOUT_MS are dropped, so a lost reply can't freeze snapshots for good. */
+  private inFlight(): boolean {
+    const cutoff = Date.now() - OPT_TIMEOUT_MS;
+    for (const [id, at] of this.optActs) if (at < cutoff) this.optActs.delete(id);
+    return this.optActs.size > 0;
+  }
+
   private send(a: Action, optimistic = false): void {
     const id = ++this.actId;
     this.acts.set(id, a);
-    if (optimistic) this.optActs.add(id);
+    if (optimistic) this.optActs.set(id, Date.now());
     this.conn.send({ t: 'act', id, act: a });
   }
 

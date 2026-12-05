@@ -453,7 +453,8 @@ export class Game {
    */
   private rollover(): void {
     const ended = this.now();
-    this.save();
+    // Everyone online gets a row for this season, even a rig that never moved, so they get the season summary.
+    this.save(true);
     const entries = this.entries();
     const record: SeasonRecord = { ...standings(this.season, entries, this.firsts), ended };
     const msg = `Season ${this.season} is over. A new map is ready.`;
@@ -697,8 +698,8 @@ export class Game {
     return Math.abs(p.rig.x - sp.x) < 0.05 && Math.abs(p.rig.y - (sp.y - RIG_H / 2)) < 0.05;
   }
 
-  private savePlayer(c: Client): void {
-    if (!c.player || this.isUntouched(c)) return;
+  private savePlayer(c: Client, force = false): void {
+    if (!c.player || (!force && this.isUntouched(c))) return;
     const p = c.player;
     // A rig in the Hearth is saved back at the gate: the fight isn't kept.
     const back = c.hearth?.back;
@@ -708,7 +709,7 @@ export class Game {
     c.hadSave = true;
   }
 
-  save(): void {
+  save(force = false): void {
     this.lastSave = this.now();
     this.store.transaction(() => {
       if (this.occupiedAt !== null) this.store.savePlayed(this.worldId, this.dayClock());
@@ -721,7 +722,7 @@ export class Game {
         this.store.saveExtra(this.worldId, { market: this.world.market, firsts: this.firsts });
         this.extraDirty = false;
       }
-      for (const c of this.clients) this.savePlayer(c);
+      for (const c of this.clients) this.savePlayer(c, force);
     });
   }
 }
