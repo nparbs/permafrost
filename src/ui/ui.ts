@@ -334,7 +334,7 @@ export class UI {
     this.title.innerHTML = '';
     const box = this.title.appendChild(el('div', 'title-box'));
     box.appendChild(el('h1', '', 'Permafrost'));
-    box.appendChild(el('p', 'tag', 'Drill deep. Mind the cold. Then mind the heat.'));
+    box.appendChild(el('p', 'tagline', 'Drill deep. Mind the cold. Then mind the heat.'));
     if (info.error) box.appendChild(el('p', 'title-error', esc(info.error)));
 
     const who = box.appendChild(el('div', 'who'));
