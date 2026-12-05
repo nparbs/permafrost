@@ -835,3 +835,77 @@ describe('seasons', () => {
     expect(lab.join().session!.recap).toBeNull();
   });
 });
+
+describe('hardening and reconciliation', () => {
+  it('rate-limits profile updates and new account creation per IP, and skips persisting untouched rigs', () => {
+    const lab = new Lab();
+    lab.game.maxAccountsPerIp = 2;
+    const a = lab.join({ hello: { name: 'Ada', paint: 0 } });
+    const b = lab.join({ hello: { name: 'Bo', paint: 1 } });
+    // Third new account from the same IP within the window is refused.
+    const c = lab.join({ hello: { name: 'Cy' } });
+    expect(c.session).toBeNull();
+    expect(c.received.some((m) => m.t === 'error' && m.code === 'full')).toBe(true);
+
+    // Dropping an untouched brand-new rig does not persist a players row.
+    lab.game.drop(b.client);
+    expect(lab.store.seasonPlayers('test', 1)).toEqual([]);
+
+    // Profile updates are throttled to once per 2s.
+    lab.game.handle(a.client, { t: 'profile', name: 'Ada2', paint: 2 });
+    expect(a.client.name).toBe('Ada2');
+    expect(a.client.paint).toBe(2);
+    lab.game.handle(a.client, { t: 'profile', name: 'Spam', paint: 4 });
+    expect(a.client.name).toBe('Ada2');
+    expect(a.client.paint).toBe(2);
+    // After 2.5 seconds (150 ticks), profile updates work again.
+    lab.run([a.session!], 150);
+    lab.game.handle(a.client, { t: 'profile', name: 'Ada3', paint: 4 });
+    expect(a.client.name).toBe('Ada3');
+    expect(a.client.paint).toBe(4);
+  });
+
+  it('restores a rejected predicted dig on reconcile instead of leaving a phantom air tile', () => {
+    const lab = new Lab();
+    const a = lab.join({ lag: 3 });
+    const s = a.session!;
+    const w = lab.game.world;
+    const x = w.station[0].x - 4;
+    w.set(x, SKY, T.ICE);
+    placeRig(a.client.player!.rig, x + 0.5, SKY);
+    lab.run([s], 10);
+    // Client predicts drilling down into (x, SKY) locally, while the server never gets those inputs.
+    const sent: ClientMsg[] = [];
+    const transport: Transport = { send: (m) => sent.push(m), close: () => {} };
+    const welcome = a.received.find((m) => m.t === 'welcome') as Welcome;
+    const ns = new NetSession(transport, welcome);
+    ns.world.set(x, SKY, T.ICE);
+    placeRig(ns.player.rig, x + 0.5, SKY);
+    ns.input.down = true;
+    for (let i = 0; i < 60; i++) ns.update(STEP);
+    expect(ns.world.get(x, SKY)).toBe(T.AIR);
+    // Server sends a snap acknowledging all inputs without confirming the tile dig.
+    const ack = sent.reduce((max, m) => (m.t === 'in' ? Math.max(max, m.s + m.i.length - 1) : max), 0);
+    const serverRig = newPlayer(w).rig;
+    placeRig(serverRig, x + 0.5, SKY);
+    transport.onMessage?.({ t: 'snap', ack, actAck: 0, rig: serverRig, cargo: {}, items: ns.player.items, stats: ns.player.stats });
+    expect(ns.world.get(x, SKY)).toBe(T.ICE);
+  });
+
+  it('does not let a stale in-flight snap revert an optimistic respawn', () => {
+    const lab = new Lab();
+    const a = lab.join({ lag: 0 });
+    const welcome = a.received.find((m) => m.t === 'welcome') as Welcome;
+    const transport: Transport = { send: () => {}, close: () => {} };
+    const ns = new NetSession(transport, welcome);
+    ns.player.rig.wrecked = true;
+    ns.player.rig.wreckedBy = 'fall';
+    const staleRig = { ...ns.player.rig };
+    expect(ns.act({ a: 'respawn' }).ok).toBe(true);
+    expect(ns.player.rig.wrecked).toBe(false);
+    // Stale snap from before the respawn arrives: must not revert wrecked back to true.
+    transport.onMessage?.({ t: 'snap', ack: 0, actAck: 0, rig: staleRig, cargo: { tin: 2 }, items: ns.player.items, stats: ns.player.stats });
+    expect(ns.player.rig.wrecked).toBe(false);
+    expect(cargoCount(ns.player)).toBe(0);
+  });
+});

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { newPlayer, placeRig, statsOf, cargoCount, RIG_H } from '../src/sim/player';
+import { revivePlayer } from '../src/sim/revive';
 import { BURN, PHYS, STEP, fuelToSurface, noInput, rigDepth, step, useItem, type Input, type SimEvent } from '../src/sim/rig';
 import { buildingAt, buyItem, buyUpgrade, refuel, repair, respawn, sellAll } from '../src/sim/station';
 import { TEMP_POINTS, tempAtDepth } from '../src/sim/temperature';
@@ -487,5 +488,73 @@ describe('station', () => {
       if (key === 'radiator') continue; // not needed until the hot zones
       expect(UPGRADES[key].tiers[1].cost).toBeLessThanOrEqual(400);
     }
+  });
+});
+
+describe('revive and safety guards', () => {
+  it('sanitizes NaN, Infinity, negative and corrupt fields in revivePlayer', () => {
+    const w = world();
+    const p = revivePlayer(w, {
+      name: 'Corrupt',
+      cash: Number.NaN,
+      prestige: -3,
+      upgrades: { drill: Number.POSITIVE_INFINITY, tank: -5, hull: 99 },
+      items: { fuelcell: Number.NaN, charge: -2, flare: 3.9 },
+      cargo: { tin: 2.7, gold: Number.NaN, copper: -4, bogus: 10 },
+      stats: { deepest: Number.NaN, earned: Number.NEGATIVE_INFINITY, dug: -8, trips: 4.8, hearthBest: Number.NaN },
+      rig: {
+        x: Number.NaN,
+        y: Number.POSITIVE_INFINITY,
+        vx: Number.NaN,
+        vy: Number.NEGATIVE_INFINITY,
+        fuel: Number.NaN,
+        hull: Number.POSITIVE_INFINITY,
+        facing: 99,
+        wreckedBy: 'not-a-cause',
+      },
+    });
+    const st = statsOf(p);
+    expect(p.cash).toBe(0);
+    expect(p.prestige).toBe(0);
+    expect(p.upgrades.drill).toBe(0);
+    expect(p.upgrades.tank).toBe(0);
+    expect(p.upgrades.hull).toBe(UPGRADES.hull.tiers.length - 1);
+    expect(p.items.fuelcell).toBe(0);
+    expect(p.items.charge).toBe(0);
+    expect(p.items.flare).toBe(3);
+    expect(p.cargo).toEqual({ tin: 2 });
+    expect(p.stats.deepest).toBe(0);
+    expect(p.stats.earned).toBe(0);
+    expect(p.stats.dug).toBe(0);
+    expect(p.stats.trips).toBe(4);
+    expect(p.stats.hearthBest).toBe(0);
+    expect(p.rig.fuel).toBe(st.tank);
+    expect(p.rig.hull).toBe(st.maxHull);
+    expect(p.rig.vx).toBe(0);
+    expect(p.rig.vy).toBe(0);
+    expect(p.rig.facing).toBe(1);
+    expect(p.rig.wreckedBy).toBeNull();
+    expect(p.rig.x).toBe(w.spawn().x);
+    expect(p.rig.y).toBeCloseTo(w.spawn().y - RIG_H / 2);
+  });
+
+  it('finishDrill returns the rig to its start position if the target tile becomes undiggable solid mid-dig', () => {
+    const w = world();
+    const p = newPlayer(w);
+    const x = openColumn(w);
+    w.set(x, SKY, T.ICE);
+    placeRig(p.rig, x + 0.5, SKY);
+    const startX = p.rig.x;
+    const startY = p.rig.y;
+    // Start drilling down into (x, SKY).
+    step(p, w, { ...noInput(), down: true }, STEP, []);
+    expect(p.rig.drill).not.toBeNull();
+    // Target tile turns into unbreakable wall before the dig finishes.
+    w.set(x, SKY, T.WALL);
+    run(w, p, {}, 2);
+    expect(p.rig.drill).toBeNull();
+    expect(p.rig.x).toBeCloseTo(startX);
+    expect(p.rig.y).toBeCloseTo(startY);
+    expect(w.get(x, SKY)).toBe(T.WALL);
   });
 });

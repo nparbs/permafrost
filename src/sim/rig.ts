@@ -269,10 +269,20 @@ function finishDrill(p: Player, world: World, ev: SimEvent[]): void {
   const r = p.rig;
   const d = r.drill!;
   r.drill = null;
+  const tile = world.get(d.tx, d.ty);
+  if (!isDiggable(tile)) {
+    // Someone else dug it (now open) or it became undiggable solid: never end up embedded in solid ground.
+    if (isSolid(tile)) {
+      r.x = d.sx;
+      r.y = d.sy;
+    } else {
+      r.x = d.ex;
+      r.y = d.ey;
+    }
+    return;
+  }
   r.x = d.ex;
   r.y = d.ey;
-  const tile = world.get(d.tx, d.ty);
-  if (!isDiggable(tile)) return; // someone else got there first
   world.set(d.tx, d.ty, T.AIR);
   p.stats.dug++;
   ev.push({ t: 'dug', x: d.tx, y: d.ty, tile });

@@ -707,13 +707,18 @@ export function visIndex(world: World, x: number, y: number): number {
  */
 export function overIndex(world: World, i: number, j: number): number {
   if (j < SKY) return -1;
-  const cells: [number, number][] = [[i - 1, j - 1], [i, j - 1], [i - 1, j], [i, j]];
   let open = 0;
   let layer = -1;
-  cells.forEach(([x, y], k) => {
-    if (y < SKY || !isSolid(world.get(x, y))) open |= 1 << k;
-    else if (layer < 0) layer = world.layerAt(x, y);
-  });
+  const x0 = i - 1;
+  const y0 = j - 1;
+  if (y0 < SKY || !isSolid(world.get(x0, y0))) open |= 1;
+  else layer = world.layerAt(x0, y0);
+  if (y0 < SKY || !isSolid(world.get(i, y0))) open |= 2;
+  else if (layer < 0) layer = world.layerAt(i, y0);
+  if (!isSolid(world.get(x0, j))) open |= 4;
+  else if (layer < 0) layer = world.layerAt(x0, j);
+  if (!isSolid(world.get(i, j))) open |= 8;
+  else if (layer < 0) layer = world.layerAt(i, j);
   if (open === 15 || layer < 0) return -1;
   const f = layer * 32 + (j === SKY ? 16 : 0) + open;
   return OVER_EMPTY[f] ? -1 : OVER_BASE + f;
@@ -1339,14 +1344,17 @@ function makeHD(scene: Phaser.Scene): void {
 /** Register every texture with Phaser once, and pick which art the scene shows. */
 export function makeTextures(scene: Phaser.Scene, high = false): void {
   showHD = high;
-  if (high) makeHD(scene);
   const tx = scene.textures;
-  if (tx.exists('tiles')) return;
-  tx.addCanvas('tiles', buildTileset());
-  PAINTS.forEach((paint, i) => {
-    const t = tx.addCanvas(`rig${i}`, buildRig(paint))!;
-    RIG_FRAMES.forEach((name, f) => t.add(name, 0, f * RIG_FRAME, 0, RIG_FRAME, RIG_FRAME));
-  });
+  if (high) {
+    makeHD(scene);
+  } else if (!tx.exists('tiles')) {
+    tx.addCanvas('tiles', buildTileset());
+    PAINTS.forEach((paint, i) => {
+      const t = tx.addCanvas(`rig${i}`, buildRig(paint))!;
+      RIG_FRAMES.forEach((name, f) => t.add(name, 0, f * RIG_FRAME, 0, RIG_FRAME, RIG_FRAME));
+    });
+  }
+  if (tx.exists('flame')) return;
   const flame = tx.addCanvas('flame', buildFlame())!;
   flame.add('f0', 0, 0, 0, 8, 8);
   flame.add('f1', 0, 8, 0, 8, 8);

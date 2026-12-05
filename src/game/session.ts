@@ -213,6 +213,7 @@ export class LocalSession implements GameSession {
     if (this.run && (a.a === 'respawn' || (a.a === 'use' && a.k === 'beacon'))) {
       // A new rig, or a recall, comes out in the dig site. There's no recalling out of the collapse.
       if (a.a === 'use' && (this.run.phase !== 'fight' || (p.items.beacon ?? 0) <= 0 || p.rig.wrecked)) return { ok: false, why: 'state' };
+      if (a.a === 'respawn' && !p.rig.wrecked && !p.rig.stalled) return { ok: false, why: 'state' };
       if (a.a === 'use') leaveHearth(this.run.back, p);
       this.endRun();
       ev.push({ t: 'hearth-leave' });
@@ -261,6 +262,7 @@ export class LocalSession implements GameSession {
   askBoards(): void {}
 
   close(): void {
+    this.endRun();
     this.env.detach();
   }
 }

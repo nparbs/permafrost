@@ -196,7 +196,7 @@ export class WorldMap {
       const depth = Math.max(0, Math.floor(p.y - SKY)) * METERS_PER_TILE;
       const sw = `<i class="sw" style="background:${PAINTS[p.paint] ?? PAINTS[0]}"></i>`;
       const tag = needsHelp(p) ? `<em>${p.flags & RIG_SOS ? 'SOS' : 'Stalled'}</em>` : '';
-      const name = p.name.replace(/[&<>"']/g, '');
+      const name = p.name.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
       row.innerHTML = `<b>${sw}${name}${tag}</b><span>${depth ? `${depth} m deep` : 'Surface'} · ${bearing(me.x, me.y, p.x, p.y)}</span>`;
     }
 

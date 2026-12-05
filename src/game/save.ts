@@ -44,13 +44,18 @@ export function loadSession(): LocalSession | null {
     const raw = localStorage.getItem(KEY);
     if (!raw) return null;
     const data = JSON.parse(raw) as SaveData;
-    if (data.v !== 1) return null;
+    if (!data || typeof data !== 'object' || data.v !== 1) return null;
+    if (typeof data.seed !== 'number' || !Number.isFinite(data.seed)) return null;
+    if (!Number.isInteger(data.width) || data.width < 40 || data.width > 512) return null;
+    if (!Array.isArray(data.diffs)) return null;
+    const diffs = data.diffs.filter((d): d is [number, number] => Array.isArray(d) && d.length === 2 && Number.isInteger(d[0]) && Number.isInteger(d[1]) && d[1] >= 0 && d[1] <= 255);
     const world = new World(data.seed, data.width);
-    world.applyDiffs(data.diffs);
+    world.applyDiffs(diffs);
     world.dirty.length = 0;
     // Offline, days only pass while the game is open: skip the time since the last save.
     const now = Date.now() / 1000;
-    world.dayStart = typeof data.dayStart === 'number' ? Math.min(now, data.dayStart + Math.max(0, now - data.at / 1000)) : now;
+    const at = typeof data.at === 'number' && Number.isFinite(data.at) ? data.at : Date.now();
+    world.dayStart = typeof data.dayStart === 'number' && Number.isFinite(data.dayStart) ? Math.min(now, data.dayStart + Math.max(0, now - at / 1000)) : now;
     return new LocalSession(world, revivePlayer(world, data.player));
   } catch {
     return null;

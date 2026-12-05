@@ -1,7 +1,7 @@
 // The HTML layer over the game: HUD, station panels, dialogs, chat, title screen and touch controls.
 
 import type { Sfx } from '../game/audio';
-import type { GameSession } from '../game/session';
+import type { GameSession, MapPeer } from '../game/session';
 import { BOARD_KEYS, type BoardKey, type Recap, type Standings } from '../net/protocol';
 import { HEARTH, atExit, atGate } from '../sim/hearth';
 import { LOGS } from '../sim/story';
@@ -170,6 +170,8 @@ interface Gauge {
   root: HTMLElement;
   bar: HTMLElement;
   text: HTMLElement;
+  lastPct: number;
+  lastWarn: boolean;
 }
 
 export class UI {
@@ -184,7 +186,7 @@ export class UI {
   private toasts: HTMLElement;
   private banner: HTMLElement;
   private prompt: HTMLButtonElement;
-  private itemBtns = new Map<ItemKey, HTMLButtonElement>();
+  private itemBtns = new Map<ItemKey, { btn: HTMLButtonElement; count: HTMLSpanElement; last: number }>();
   private panel: HTMLElement;
   private panelTitle: HTMLElement;
   private panelBody: HTMLElement;
@@ -217,6 +219,24 @@ export class UI {
   /** Marks the fuel for the flight home on the fuel gauge. */
   private homeMark: HTMLElement;
   private sosArrow: HTMLElement;
+  private sosArrowIcon: HTMLElement;
+  private sosArrowText: HTMLElement;
+  private viewW = window.innerWidth;
+  private viewH = window.innerHeight;
+  private hudCache = {
+    homeShow: false,
+    homeLeft: '',
+    tempCls: '',
+    tempTitle: '',
+    dayCls: '',
+    cold: false,
+    hot: false,
+    hearthShow: false,
+    hearthWarn: false,
+    sosShow: false,
+    sosTransform: '',
+    sosRot: '',
+  };
   /** The state of the Hearth fight, under the top of the screen. */
   private hearthHud: HTMLElement;
   private credits: HTMLElement;
@@ -248,7 +268,7 @@ export class UI {
       const track = root.appendChild(el('i'));
       const bar = track.appendChild(el('s'));
       const text = track.appendChild(el('span'));
-      return { root, bar, text };
+      return { root, bar, text, lastPct: -1, lastWarn: false };
     };
     this.gauges = { fuel: gauge('fuel', 'Fuel'), hull: gauge('hull', 'Hull'), cargo: gauge('cargo', 'Cargo') };
     this.homeMark = this.gauges.fuel.bar.parentElement!.appendChild(el('u'));
@@ -269,6 +289,18 @@ export class UI {
 
     r.appendChild(el('div', 'bars'));
     this.sosArrow = r.appendChild(el('div', 'sos-arrow', '<i></i><span></span>'));
+    this.sosArrowIcon = this.sosArrow.firstElementChild as HTMLElement;
+    this.sosArrowText = this.sosArrow.lastElementChild as HTMLElement;
+    this.viewW = this.root.clientWidth || window.innerWidth;
+    this.viewH = this.root.clientHeight || window.innerHeight;
+    window.addEventListener(
+      'resize',
+      () => {
+        this.viewW = this.root.clientWidth || window.innerWidth;
+        this.viewH = this.root.clientHeight || window.innerHeight;
+      },
+      { passive: true },
+    );
     this.death = r.appendChild(el('div', 'death'));
     this.hearthHud = r.appendChild(el('div', 'hearth-hud'));
     this.credits = r.appendChild(el('div', 'credits hidden'));
@@ -280,7 +312,7 @@ export class UI {
       const b = button(`<kbd>${ITEMS[k].hotkey}</kbd>${icon(k)}<span></span>`, () => this.useItem(k), 'item');
       b.title = `${ITEMS[k].name}: ${ITEMS[k].blurb}`;
       items.appendChild(b);
-      this.itemBtns.set(k, b);
+      this.itemBtns.set(k, { btn: b, count: b.querySelector('span')!, last: -1 });
     }
 
     this.chatBox = r.appendChild(el('form', 'chat-box hidden'));
@@ -426,9 +458,16 @@ export class UI {
   }
 
   private setGauge(g: Gauge, k: number, text: string, warn: boolean): void {
-    g.bar.style.width = `${Math.max(0, Math.min(1, k)) * 100}%`;
+    const pct = Math.round(Math.max(0, Math.min(1, k)) * 1000) / 10;
+    if (pct !== g.lastPct) {
+      g.lastPct = pct;
+      g.bar.style.width = `${pct}%`;
+    }
     this.setText(g.text, text);
-    g.root.classList.toggle('warn', warn);
+    if (warn !== g.lastWarn) {
+      g.lastWarn = warn;
+      g.root.classList.toggle('warn', warn);
+    }
   }
 
   frame(): void {
@@ -436,12 +475,23 @@ export class UI {
     const r = p.rig;
     const st = statsOf(p);
     const d = rigDepth(r);
+    const hc = this.hudCache;
     const fuelK = r.fuel / st.tank;
     // The white tick is what the flight home takes from here. Below it, the gauge blinks.
     const home = d > 3 ? fuelToSurface(p, this.s.world) : 0;
     this.setGauge(this.gauges.fuel, fuelK, `${r.fuel.toFixed(1)} / ${st.tank} L`, d > 0.5 && (fuelK < 0.2 || r.fuel < home));
-    this.homeMark.style.display = home > 0 ? 'block' : 'none';
-    if (home > 0) this.homeMark.style.left = `${Math.min(1, home / st.tank) * 100}%`;
+    const homeShow = home > 0;
+    if (homeShow !== hc.homeShow) {
+      hc.homeShow = homeShow;
+      this.homeMark.style.display = homeShow ? 'block' : 'none';
+    }
+    if (homeShow) {
+      const homeLeft = `${Math.round(Math.min(1, home / st.tank) * 1000) / 10}%`;
+      if (homeLeft !== hc.homeLeft) {
+        hc.homeLeft = homeLeft;
+        this.homeMark.style.left = homeLeft;
+      }
+    }
     this.setGauge(this.gauges.hull, r.hull / st.maxHull, `${Math.ceil(r.hull)} / ${st.maxHull}`, r.hull / st.maxHull < 0.25);
     const n = cargoCount(p);
     this.setGauge(this.gauges.cargo, n / st.cargo, `${n} / ${st.cargo}`, n >= st.cargo);
@@ -451,20 +501,39 @@ export class UI {
     const t = Math.round(ambientTemp(w, Math.max(0, d)));
     const storm = d < 12 && blizzardAt(w.seed, w.time) > 0.2;
     this.setText(this.temp, storm ? `${t}°C · Blizzard` : `${t}°C`);
-    this.temp.className = `temp ${r.cold ? 'cold' : r.hot ? 'hot' : ''}`;
-    this.temp.title = `Your rig works from ${st.minTemp}°C to ${st.maxTemp}°C`;
+    const tempCls = `temp ${r.cold ? 'cold' : r.hot ? 'hot' : ''}`;
+    if (tempCls !== hc.tempCls) {
+      hc.tempCls = tempCls;
+      this.temp.className = tempCls;
+    }
+    const tempTitle = `Your rig works from ${st.minTemp}°C to ${st.maxTemp}°C`;
+    if (tempTitle !== hc.tempTitle) {
+      hc.tempTitle = tempTitle;
+      this.temp.title = tempTitle;
+    }
     const part = dayPart(dayPhase(w));
     this.setText(this.day, `Day ${dayNumber(w)} · ${part}`);
-    this.day.className = `day ${part.toLowerCase()}`;
+    const dayCls = `day ${part.toLowerCase()}`;
+    if (dayCls !== hc.dayCls) {
+      hc.dayCls = dayCls;
+      this.day.className = dayCls;
+    }
     this.setText(this.onlineEl, this.s.online ? `● ${this.s.onlineCount()} online` : 'Offline');
-    this.root.classList.toggle('cold', r.cold);
-    this.root.classList.toggle('hot', r.hot);
+    if (r.cold !== hc.cold) {
+      hc.cold = r.cold;
+      this.root.classList.toggle('cold', r.cold);
+    }
+    if (r.hot !== hc.hot) {
+      hc.hot = r.hot;
+      this.root.classList.toggle('hot', r.hot);
+    }
 
-
-    for (const [k, b] of this.itemBtns) {
+    for (const [k, it] of this.itemBtns) {
       const c = p.items[k] ?? 0;
-      this.setText(b.querySelector('span')!, c ? String(c) : '');
-      b.classList.toggle('empty', c === 0);
+      if (c === it.last) continue;
+      it.last = c;
+      this.setText(it.count, c ? String(c) : '');
+      it.btn.classList.toggle('empty', c === 0);
     }
 
     const pr = this.render || this.busy ? null : this.promptNow();
@@ -479,7 +548,11 @@ export class UI {
       else if (pr?.kind === 'exit') this.prompt.innerHTML = `<kbd>E</kbd><b>Leave</b><span>The Hearth</span>`;
     }
     const h = this.busy || this.titleOpen ? null : this.s.hearth();
-    this.hearthHud.classList.toggle('show', !!h);
+    const hearthShow = !!h;
+    if (hearthShow !== hc.hearthShow) {
+      hc.hearthShow = hearthShow;
+      this.hearthHud.classList.toggle('show', hearthShow);
+    }
     if (h) {
       const soon = h.phase === 'fight' && h.pulseIn < HEARTH.warn;
       let text: string;
@@ -487,10 +560,15 @@ export class UI {
       else if (soon) text = 'Pulse! Get off the ground';
       else text = `${h.open ? 'Heart exposed' : `Vents left: ${h.vents}`} · pulse in ${Math.ceil(h.pulseIn)}`;
       this.setText(this.hearthHud, text);
-      this.hearthHud.classList.toggle('warn', soon || h.phase === 'escape');
+      const warn = soon || h.phase === 'escape';
+      if (warn !== hc.hearthWarn) {
+        hc.hearthWarn = warn;
+        this.hearthHud.classList.toggle('warn', warn);
+      }
     }
-    this.minimap.frame(this.s, this.s.online && !this.titleOpen && this.s.mapPeers().length > 0);
-    this.frameSos();
+    const mapPeers = this.s.online && !this.titleOpen ? this.s.mapPeers() : null;
+    this.minimap.frame(this.s, !!mapPeers && mapPeers.length > 0);
+    this.frameSos(mapPeers);
     if (this.worldMap && this.panelKind === 'map') this.worldMap.draw();
 
     const layer = layerForDepth(d);
@@ -502,13 +580,14 @@ export class UI {
   }
 
   /** An arrow at the edge of the screen pointing at the nearest miner who sent an SOS. */
-  private frameSos(): void {
+  private frameSos(mapPeers: MapPeer[] | null): void {
     const a = this.sosArrow;
+    const hc = this.hudCache;
     const me = this.s.player.rig;
     let best: { name: string; dx: number; dy: number } | null = null;
     let near = Infinity;
-    if (this.s.online && !this.busy && !this.titleOpen && !me.stalled) {
-      for (const o of this.s.mapPeers()) {
+    if (mapPeers && !this.busy && !me.stalled) {
+      for (const o of mapPeers) {
         if (!(o.flags & RIG_SOS) || o.flags & RIG_WRECKED) continue;
         const dist = Math.hypot(o.x - me.x, o.y - me.y);
         if (dist < near) {
@@ -519,18 +598,32 @@ export class UI {
     }
     // Close enough to see them (and their SOS tag) on screen.
     if (!best || near < 6) {
-      a.classList.remove('show');
+      if (hc.sosShow) {
+        hc.sosShow = false;
+        a.classList.remove('show');
+      }
       return;
     }
     const ang = Math.atan2(best.dy, best.dx);
-    const w = this.root.clientWidth;
-    const h = this.root.clientHeight;
+    const w = this.viewW;
+    const h = this.viewH;
     const x = w / 2 + Math.cos(ang) * Math.max(40, w / 2 - 70);
     const y = h / 2 + Math.sin(ang) * Math.max(40, h / 2 - 84);
-    a.classList.add('show');
-    a.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px) translate(-50%, -50%)`;
-    (a.firstElementChild as HTMLElement).style.transform = `rotate(${ang.toFixed(2)}rad)`;
-    this.setText(a.lastElementChild as HTMLElement, `SOS · ${best.name} · ${Math.round(near) * METERS_PER_TILE} m`);
+    if (!hc.sosShow) {
+      hc.sosShow = true;
+      a.classList.add('show');
+    }
+    const transform = `translate(${Math.round(x)}px, ${Math.round(y)}px) translate(-50%, -50%)`;
+    if (transform !== hc.sosTransform) {
+      hc.sosTransform = transform;
+      a.style.transform = transform;
+    }
+    const rot = `rotate(${ang.toFixed(2)}rad)`;
+    if (rot !== hc.sosRot) {
+      hc.sosRot = rot;
+      this.sosArrowIcon.style.transform = rot;
+    }
+    this.setText(this.sosArrowText, `SOS · ${best.name} · ${Math.round(near) * METERS_PER_TILE} m`);
   }
 
   showBanner(title: string, sub: string): void {
@@ -842,7 +935,7 @@ export class UI {
       const st = this.boardTab === 'last' ? info.last! : info.now;
       const stats = this.s.player.stats;
       const grid = box.appendChild(el('div', 'boards'));
-      for (const k of BOARD_KEYS) grid.appendChild(this.boardTable(st, k, this.boardTab === 'now' ? { v: Math.floor((k === 'hearth' ? stats.hearthBest : stats[k]) ?? 0), rank: 0 } : undefined));
+      for (const k of BOARD_KEYS) grid.appendChild(this.boardTable(st, k, this.boardTab === 'now' ? { v: k === 'hearth' ? Math.round(stats.hearthBest ?? 0) : Math.floor(stats[k] ?? 0), rank: 0 } : undefined));
       box.appendChild(
         el('p', 'note', this.boardTab === 'last' ? `How season ${info.last!.season} ended.` : 'When the season ends, the map is regenerated and rigs, cash and upgrades start over. The final boards are kept.'),
       );
@@ -1286,7 +1379,7 @@ export class UI {
         const row = box.appendChild(el('div', 'code-show'));
         row.appendChild(el('p', '', `Your code: <b>${c}</b>`));
         row.appendChild(button('Copy', () => {
-          void navigator.clipboard?.writeText(c).then(() => this.toast('Code copied', 'good', 1400));
+          void navigator.clipboard?.writeText(c).then(() => this.toast('Code copied', 'good', 1400)).catch(() => {});
         }));
         box.appendChild(el('p', 'note', 'Enter this code on another phone or computer to play as the same miner. Keep it to yourself: anyone with it can play as you.'));
       }
@@ -1297,7 +1390,7 @@ export class UI {
         }, 'wide danger'));
       }
       box.appendChild(
-        el('p', 'note', `Deepest: <b>${meters(p.stats.deepest)}</b> · Earned: <b>${money(p.stats.earned)}</b> · Trips sold: <b>${p.stats.trips}</b> · Tiles dug: <b>${p.stats.dug}</b>${p.stats.rescues ? ` · Rescues: <b>${p.stats.rescues}</b>` : ''}${p.stats.deaths ? ` · Rigs lost: <b>${p.stats.deaths}</b>` : ''} · Recorders: <b>${p.logs.length}/${LOGS.length}</b>${p.prestige ? ` · Prestige: <b>${stars(p.prestige)}</b>${p.stats.hearthBest ? ` · Fastest Hearth: <b>${clock(p.stats.hearthBest)}</b>` : ''}` : ''}`),
+        el('p', 'note', `Deepest: <b>${meters(p.stats.deepest)}</b> · Earned: <b>${money(p.stats.earned)}</b> · Trips sold: <b>${p.stats.trips}</b> · Tiles dug: <b>${p.stats.dug}</b>${p.stats.rescues ? ` · Rescues: <b>${p.stats.rescues}</b>` : ''}${p.stats.deaths ? ` · Rigs lost: <b>${p.stats.deaths}</b>` : ''} · Recorders: <b>${p.logs.length}/${LOGS.length}</b>${p.prestige ? ` · Prestige: <b>${stars(p.prestige)}</b>${p.stats.hearthBest ? ` · Fastest Hearth: <b>${clock(Math.round(p.stats.hearthBest))}</b>` : ''}` : ''}`),
       );
       box.appendChild(el('p', 'note dim', `Permafrost v${__APP_VERSION__}. ${this.s.online ? 'Saved on the server.' : 'Saved in this browser.'}`));
       return box;

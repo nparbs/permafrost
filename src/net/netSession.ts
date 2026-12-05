@@ -33,6 +33,8 @@ const FX_PASS = new Set<SimEvent['t']>(['loose', 'fall', 'crash', 'thump', 'pour
 
 /** Past this many unanswered ticks (4 s) we stop predicting and wait for the server. */
 const MAX_UNACKED = 240;
+/** An optimistic action with no reply after this long stops holding back snapshots. */
+const OPT_TIMEOUT_MS = 3000;
 
 export class NetSession implements GameSession {
   readonly online = true;
@@ -62,6 +64,8 @@ export class NetSession implements GameSession {
   private count: number;
   private actId = 0;
   private acts = new Map<number, Action>();
+  /** In-flight actions that mutated local player state optimistically, so stale snaps don't revert them. */
+  private optActs = new Map<number, number>();
   private offset = { x: 0, y: 0 };
   private closed = false;
   /** Everyone's last known spot from the server's once-a-second map message. */
@@ -177,11 +181,14 @@ export class NetSession implements GameSession {
   }
 
   private stepLocal(seq: number, bits: number, ev: SimEvent[]): void {
-    const from = ev.length;
-    step(this.player, this.world, unpackInput(bits), STEP, ev);
-    for (let k = from; k < ev.length; k++) {
-      const e = ev[k];
-      if (e.t === 'dug') this.pending.push({ seq, i: e.y * this.world.w + e.x, t: e.tile });
+    const w = this.world;
+    w.onSet = (x, y, was, now) => {
+      if (now === T.AIR && was !== T.AIR) this.pending.push({ seq, i: y * w.w + x, t: was });
+    };
+    try {
+      step(this.player, w, unpackInput(bits), STEP, ev);
+    } finally {
+      w.onSet = undefined;
     }
   }
 
@@ -197,6 +204,7 @@ export class NetSession implements GameSession {
         this.reconcile(m.ack, m);
         break;
       case 'me': {
+        if (this.inFlight()) break;
         const p = m.player;
         // Recorders we've just touched may not have reached the server's copy yet: keep them.
         const logs = [...new Set([...(p.logs ?? []), ...this.player.logs])];
@@ -206,6 +214,7 @@ export class NetSession implements GameSession {
       case 'res': {
         const act = this.acts.get(m.id);
         this.acts.delete(m.id);
+        this.optActs.delete(m.id);
         // The server didn't let us through the gate after all: step back out.
         if (act?.a === 'enter' && !m.res.ok) this.goOut();
         if (act && !m.res.ok) this.emit([{ t: 'refused', act, res: m.res }]);
@@ -332,14 +341,18 @@ export class NetSession implements GameSession {
     // A snapshot from the other side of the gate (sent before the server caught up with us, or the
     // other way round) has the rig in the wrong world: skip it.
     if (!!m.h !== !!this.arena) return;
+    if (m.actAck !== undefined) this.optActs.delete(m.actAck);
+    // An optimistic respawn or station action is still in flight: don't let an older snapshot revert it.
+    if (this.inFlight()) return;
     this.view = m.h ?? null;
     const r = this.player.rig;
     const before = { x: r.x + this.offset.x, y: r.y + this.offset.y };
     while (this.unacked.length && this.unacked[0][0] <= ack) this.unacked.shift();
     const w = this.world;
-    const redo = this.pending.filter((p) => p.seq > ack);
-    for (let k = redo.length - 1; k >= 0; k--) {
-      const p = redo[k];
+    // Server-confirmed digs were already removed from `pending` by 'tiles' before this 'snap';
+    // anything still here (including seq <= ack that the server rejected) must be restored.
+    for (let k = this.pending.length - 1; k >= 0; k--) {
+      const p = this.pending[k];
       if (w.tiles[p.i] === T.AIR) w.set(p.i % w.w, Math.floor(p.i / w.w), p.t);
     }
     this.pending = [];
@@ -383,18 +396,26 @@ export class NetSession implements GameSession {
       this.send(a);
       return { ok: true };
     }
-    // A new rig after a wreck in the Hearth comes out in the dig site.
-    if (a.a === 'respawn' && this.arena && this.player.rig.wrecked) this.goOut();
+    // A new rig after a wreck or stall in the Hearth comes out in the dig site.
+    if (a.a === 'respawn' && this.arena && (this.player.rig.wrecked || this.player.rig.stalled)) this.goOut();
     const ev: SimEvent[] = [];
     const res = applyAction(this.player, this.world, a, ev);
-    if (res.ok) this.send(a);
+    if (res.ok) this.send(a, true);
     this.emit(ev);
     return res;
   }
 
-  private send(a: Action): void {
+  /** True while an optimistic action awaits its reply. Entries older than OPT_TIMEOUT_MS are dropped, so a lost reply can't freeze snapshots for good. */
+  private inFlight(): boolean {
+    const cutoff = Date.now() - OPT_TIMEOUT_MS;
+    for (const [id, at] of this.optActs) if (at < cutoff) this.optActs.delete(id);
+    return this.optActs.size > 0;
+  }
+
+  private send(a: Action, optimistic = false): void {
     const id = ++this.actId;
     this.acts.set(id, a);
+    if (optimistic) this.optActs.set(id, Date.now());
     this.conn.send({ t: 'act', id, act: a });
   }
 

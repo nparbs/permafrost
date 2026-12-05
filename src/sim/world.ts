@@ -323,6 +323,13 @@ export class World {
       // A world saved before v0.5 may have a hole where a pad, a recorder or the gate now is. Those stay.
       const gen = this.tiles[i];
       if (gen === T.PAD || gen === T.LOG || gen === T.GATE) continue;
+      if (!this.diffs.has(i) && !this.onSet) {
+        if (gen === t) continue;
+        this.tiles[i] = t;
+        this.diffs.set(i, t);
+        this.dirty.push(i);
+        continue;
+      }
       this.set(i % this.w, Math.floor(i / this.w), t);
     }
   }

@@ -12,7 +12,7 @@ import { SKY, ARENA } from '../sim/world';
 import { HEARTH } from '../sim/hearth';
 import { quality } from './gfx';
 import type { GameSession, SessionEvent } from './session';
-import { LAYER_PAL, PAINTS, TS, backColor, debrisColor, frameFor, makeTextures, overIndex, rgbNum, rigKey, tileFrame, tilesKey, visIndex } from './textures';
+import { LAYER_PAL, PAINTS, TS, backColor, debrisColor, frameFor, makeTextures, overIndex, rigKey, tileFrame, tilesKey, visIndex } from './textures';
 
 /** Moments in a cutscene that want a sound. */
 export type Cue = 'sputter' | 'freeze' | 'crash' | 'boom' | 'hiss' | 'rotor' | 'land';
@@ -499,21 +499,32 @@ export class GameScene extends Phaser.Scene {
   private bite(tx: number, ty: number, cx: number, cy: number): void {
     const world = this.session.world;
     if (!isDiggable(world.get(tx, ty))) return;
-    const pal = LAYER_PAL[world.layerAt(tx, ty)];
-    const back = rgbNum(backColor(world.layerAt(tx, ty)).map((v) => v * 0.82) as [number, number, number]);
-    const rim = rgbNum(pal.dark.map((v) => v * 0.55) as [number, number, number]);
+    const layer = world.layerAt(tx, ty);
+    const pal = LAYER_PAL[layer];
+    const bc = backColor(layer);
+    const back = (((bc[0] * 0.82) & 255) << 16) | (((bc[1] * 0.82) & 255) << 8) | ((bc[2] * 0.82) & 255);
+    const rim = (((pal.dark[0] * 0.55) & 255) << 16) | (((pal.dark[1] * 0.55) & 255) << 8) | ((pal.dark[2] * 0.55) & 255);
     const g = this.bites;
     const x0 = tx * TS;
     const x1 = x0 + TS;
+    const rRim = BITE_R + 1.5;
+    const rRim2 = rRim * rRim;
+    const rBack2 = BITE_R * BITE_R;
     for (let j = 0; j < TS; j++) {
       const y = ty * TS + j;
       const dy = y + 0.5 - cy;
-      for (const [rad, col] of [[BITE_R + 1.5, rim], [BITE_R, back]]) {
-        if (Math.abs(dy) >= rad) continue;
-        const hw = Math.sqrt(rad * rad - dy * dy);
+      const dy2 = dy * dy;
+      if (dy2 < rRim2) {
+        const hw = Math.sqrt(rRim2 - dy2);
         const a = Math.max(x0, Math.round(cx - hw));
         const b = Math.min(x1, Math.round(cx + hw));
-        if (b > a) g.fillStyle(col).fillRect(a, y, b - a, 1);
+        if (b > a) g.fillStyle(rim).fillRect(a, y, b - a, 1);
+      }
+      if (dy2 < rBack2) {
+        const hw = Math.sqrt(rBack2 - dy2);
+        const a = Math.max(x0, Math.round(cx - hw));
+        const b = Math.min(x1, Math.round(cx + hw));
+        if (b > a) g.fillStyle(back).fillRect(a, y, b - a, 1);
       }
     }
   }
@@ -1206,6 +1217,16 @@ export class GameScene extends Phaser.Scene {
     if (!c) return;
     if (c.kind === 'arrive') this.endArrival(c);
     else if (c.phase !== 'fade' && (c.phase === 'drop' || c.t > 0.5)) this.fadeOut(c);
+  }
+
+  /** Abort an active cutscene (e.g. rescued during a fuel give-up) without running its completion callback. */
+  cancelCutscene(): void {
+    if (!this.cine) return;
+    this.cine = null;
+    this.resetRigLook();
+    this.lifter.setVisible(false);
+    this.cable.clear();
+    this.cameras.main.resetFX();
   }
 
   private fadeOut(c: Cine): void {

@@ -5,7 +5,11 @@ set -eu
 cd "$HOME/permafrost"
 git fetch --quiet origin main
 git merge --ff-only --quiet origin/main
-sg docker -c "docker compose up -d --build" 2>&1 | tail -5
+if ! out=$(sg docker -c "docker compose up -d --build" 2>&1); then
+  printf '%s\n' "$out" | tail -20 >&2
+  exit 1
+fi
+printf '%s\n' "$out" | tail -5
 sleep 3
 sg docker -c "docker compose ps --format '{{.Name}} {{.Status}}'"
 echo "Deployed $(git rev-parse --short HEAD)"
