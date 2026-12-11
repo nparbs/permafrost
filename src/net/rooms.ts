@@ -3,8 +3,8 @@
 
 import { HAZARDS, type Hazard, type WorldOptions } from '../sim/options';
 
-/** Letters with no look-alikes: no I, L or O (and no digits at all). */
-export const ROOM_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ';
+/** Consonants with no look-alikes: no L, no vowels (so a code can't spell a word) and no digits. 19^6 is about 47 million codes. */
+export const ROOM_ALPHABET = 'BCDFGHJKMNPQRSTVWXZ';
 export const ROOM_CODE_LEN = 6;
 export const ROOM_WIDTHS = [80, 120, 160] as const;
 /** The most miners in one room at a time. */

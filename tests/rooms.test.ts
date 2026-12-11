@@ -65,7 +65,7 @@ describe('world options', () => {
 
 describe('room codes and settings', () => {
   it('makes six letters from an alphabet without look-alikes', () => {
-    expect(ROOM_ALPHABET).not.toMatch(/[ILO01]/);
+    expect(ROOM_ALPHABET).not.toMatch(/[ILO01AEUY]/);
     const rand = mulberry32(3);
     for (let i = 0; i < 200; i++) {
       const c = newRoomCode(rand);
@@ -75,7 +75,8 @@ describe('room codes and settings', () => {
   });
 
   it('cleans typed codes and refuses malformed ones', () => {
-    expect(cleanRoomCode(' abc-def ')).toBe('ABCDEF');
+    expect(cleanRoomCode(' bcd-fgh ')).toBe('BCDFGH');
+    expect(cleanRoomCode('ABCDEF')).toBe('');
     expect(cleanRoomCode('ABCDE')).toBe('');
     expect(cleanRoomCode('ABCDEFG')).toBe('');
     expect(cleanRoomCode('ABCDEI')).toBe('');
