@@ -7,7 +7,8 @@ import { GameScene, type Cue, type SceneData } from './game/GameScene';
 import { setQuality } from './game/gfx';
 import { clearSave, hasSave, loadSession, prefs, saveSession } from './game/save';
 import { LocalSession, type GameSession, type SessionEvent } from './game/session';
-import { connect } from './net/connect';
+import { connect, listRooms } from './net/connect';
+import { cleanRoomCode, type WorldChoice } from './net/rooms';
 import { NetSession } from './net/netSession';
 import { PAINT_COUNT } from './net/protocol';
 import { dayNumber } from './sim/daytime';
@@ -49,6 +50,7 @@ const ui = new UI(sfx, {
     play();
   },
   goOnline: (o) => void goOnline(o),
+  listRooms: () => listRooms(prefs.get('token') ?? ''),
   leave: () => {
     if (session instanceof LocalSession) saveSession(session);
     session.close();
@@ -90,7 +92,11 @@ const scene = () => game.scene.getScene('Game') as GameScene | null;
 game.scene.add('Game', GameScene, true, { session, onFrame, onCue } satisfies SceneData);
 session.on(onEvent);
 ui.bind(session);
-ui.showTitle(titleInfo());
+// A room link (?room=CODE) opens straight into Join. The link is used up, so a reload shows the title.
+const linkedRoom = cleanRoomCode(new URLSearchParams(location.search).get('room'));
+if (new URLSearchParams(location.search).has('room')) history.replaceState(null, '', location.pathname);
+if (linkedRoom) ui.showJoin(titleInfo(), linkedRoom);
+else ui.showTitle(titleInfo());
 
 /** Switch the game over to a new session. */
 function use(s: GameSession): void {
@@ -265,9 +271,12 @@ function onCue(cue: Cue): void {
   }
 }
 
-async function join(o: { name?: string; paint: number; token?: string }): Promise<NetSession> {
+/** The room this page is in, so a dropped connection comes back to the same world. Undefined for the public one. */
+let currentWorld: WorldChoice | undefined;
+
+async function join(o: { name?: string; paint: number; token?: string; world?: WorldChoice }): Promise<NetSession> {
   const token = o.token ?? prefs.get('token') ?? undefined;
-  const { transport, welcome } = await connect({ token, name: o.name || undefined, paint: o.paint });
+  const { transport, welcome } = await connect({ token, name: o.name || undefined, paint: o.paint, world: o.world });
   prefs.set('token', welcome.token);
   prefs.set('name', welcome.you.name);
   prefs.set('paint', String(welcome.you.paint));
@@ -275,19 +284,37 @@ async function join(o: { name?: string; paint: number; token?: string }): Promis
   return new NetSession(transport, welcome);
 }
 
-async function goOnline(o: { name: string; paint: number; token?: string }): Promise<void> {
+async function goOnline(o: { name: string; paint: number; token?: string; world?: WorldChoice }): Promise<void> {
   sfx.unlock();
   ui.showConnecting();
   try {
     const s = await join(o);
+    const room = s.room();
+    currentWorld = room ? { join: room } : undefined;
     use(s);
+    if (o.world && 'create' in o.world) {
+      // A new room: show the code first. The rig waits on the pad until the miner starts.
+      s.paused = true;
+      ui.showRoomCode(room!, o.world.create, () => {
+        play();
+        ui.toast(`Room <b>${room}</b>. Friends can join with the code or the link in the menu.`, 'good', 4000);
+      });
+      return;
+    }
     play();
+    if (room) {
+      ui.toast(`Room <b>${room}</b>, ${esc(s.me.name)}. ${s.onlineCount()} online.`, 'good', 3000);
+      return;
+    }
     ui.toast(`Welcome to Rime Station, ${esc(s.me.name)}. ${s.onlineCount()} online.`, 'good', 3000);
     const se = s.season();
     const left = se ? se.ends - s.world.time * 1000 : Infinity;
     if (se && left < 3 * 86_400_000) ui.toast(`Season ${se.n} ends in ${timeLeft(left)}. The map, rigs, cash and upgrades reset then.`, 'warn', 6000);
   } catch (e) {
-    ui.showTitle(titleInfo(e instanceof Error ? e.message : String(e)));
+    const msg = e instanceof Error ? e.message : String(e);
+    if (o.world && 'join' in o.world) ui.showJoin(titleInfo(), o.world.join, msg);
+    else if (o.world) ui.showRooms(titleInfo(), msg);
+    else ui.showTitle(titleInfo(msg));
   }
 }
 
@@ -301,7 +328,7 @@ async function reconnect(reason: string): Promise<void> {
     await new Promise((r) => setTimeout(r, wait));
     if (session !== old || ui.titleOpen) break; // the player went somewhere else meanwhile
     try {
-      const s = await join({ paint: paintPref() });
+      const s = await join({ paint: paintPref(), world: currentWorld });
       if (session !== old || ui.titleOpen) {
         s.close();
         retrying = false;

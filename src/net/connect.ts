@@ -2,6 +2,7 @@
 
 import type { Transport, Welcome } from './netSession';
 import { PROTOCOL_VERSION, type ServerMsg } from './protocol';
+import type { RoomSummary, WorldChoice } from './rooms';
 
 export function wsUrl(): string {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -12,6 +13,8 @@ export interface Hello {
   token?: string;
   name?: string;
   paint?: number;
+  /** Which world: a room to join or create. Without it, the public world. */
+  world?: WorldChoice;
 }
 
 export function connect(hello: Hello, url = wsUrl(), timeoutMs = 8000): Promise<{ transport: Transport; welcome: Welcome }> {
@@ -77,5 +80,40 @@ export function connect(hello: Hello, url = wsUrl(), timeoutMs = 8000): Promise<
       if (!done) fail("Couldn't reach the server.");
       else t.onClose?.(e.reason || 'The connection dropped.');
     };
+  });
+}
+
+/** The rooms this account owns or has played in, over a short connection of its own. */
+export function listRooms(token: string, url = wsUrl(), timeoutMs = 6000): Promise<{ rooms: RoomSummary[]; max: number }> {
+  return new Promise((resolve, reject) => {
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(url);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const end = (fn: () => void) => {
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+      fn();
+    };
+    const timer = setTimeout(() => end(() => reject(new Error("The server didn't answer."))), timeoutMs);
+    ws.onopen = () => ws.send(JSON.stringify({ t: 'myRooms', token }));
+    ws.onmessage = (e) => {
+      let m: ServerMsg;
+      try {
+        m = JSON.parse(String(e.data));
+      } catch {
+        return;
+      }
+      if (m.t === 'rooms') end(() => resolve({ rooms: m.rooms, max: m.max }));
+      else if (m.t === 'error') end(() => reject(new Error(m.msg)));
+    };
+    ws.onclose = () => end(() => reject(new Error("Couldn't reach the server.")));
   });
 }

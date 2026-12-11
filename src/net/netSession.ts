@@ -77,12 +77,13 @@ export class NetSession implements GameSession {
   private boardsInfo: BoardsInfo | null = null;
   private boardsAsked = 0;
   readonly recap: Recap | null;
+  private roomCode: string | null;
 
   constructor(
     private conn: Transport,
     w: Welcome,
   ) {
-    this.main = new World(w.world.seed, w.world.width);
+    this.main = new World(w.world.seed, w.world.width, 'main', w.world.opts);
     this.main.applyDiffs(decodeDiffs(w.world.diffs));
     this.main.dirty.length = 0;
     this.player = revivePlayer(this.main, w.player);
@@ -95,7 +96,9 @@ export class NetSession implements GameSession {
     // An older server doesn't say when day 1 began: then it starts now.
     this.world.dayStart = w.world.started != null ? w.world.started / 1000 : this.world.time;
     this.world.rescue = this.count > 1;
-    this.world.market = reviveMarket(w.world.market);
+    // A room with the market off sells everything at list price: no market at all.
+    this.world.market = this.main.opts.market ? reviveMarket(w.world.market) : null;
+    this.roomCode = w.world.room ?? null;
     this.seasonInfo = w.world.ends != null ? { n: w.world.season, ends: w.world.ends } : null;
     this.recap = w.recap ?? null;
     for (const p of w.peers) this.addPeer(p);
@@ -317,6 +320,7 @@ export class NetSession implements GameSession {
         break;
       }
       case 'market':
+        if (!this.main.market) break;
         this.main.market = reviveMarket(m.m);
         this.emit([{ t: 'market' }]);
         break;
@@ -325,7 +329,7 @@ export class NetSession implements GameSession {
         break;
       case 'boards':
         this.boardsInfo = { now: m.now, ends: m.ends, last: m.last };
-        this.seasonInfo = { n: m.now.season, ends: m.ends };
+        if (!this.roomCode) this.seasonInfo = { n: m.now.season, ends: m.ends };
         this.emit([{ t: 'boards' }]);
         break;
       case 'error':
@@ -471,6 +475,10 @@ export class NetSession implements GameSession {
 
   myId(): string {
     return this.me.id;
+  }
+
+  room(): string | null {
+    return this.roomCode;
   }
 
   season(): { n: number; ends: number } | null {

@@ -16,9 +16,21 @@ import { aid } from '../src/sim/station';
 import { MINERALS, MINERAL_INDEX } from '../src/sim/tiles';
 import { World } from '../src/sim/world';
 import { allRanks, standings, type Entry } from './boards';
-import type { Store, WorldRow } from './db';
+import { ROOM_MAX_PLAYERS, type RoomSettings } from '../src/net/rooms';
+import type { Account, Store, WorldRow } from './db';
+import { RateWindow } from './limits';
 
 export const PUBLIC_WIDTH = 240;
+
+/** What makes a Game a private room, or lets games share a limit. */
+export interface GameExtra {
+  /** The room's code. Without it, this is the public world (with seasons). */
+  room?: string;
+  settings?: RoomSettings;
+  maxPlayers?: number;
+  accountLimit?: RateWindow;
+  now?: () => number;
+}
 /** How far away (in tiles) other rigs are sent to you. */
 const VIEW_X = 40;
 const VIEW_Y = 28;
@@ -37,7 +49,6 @@ const PROFILE_EVERY_MS = 2000;
 /** Per-IP sliding window for new account creation. */
 const ACCOUNT_WINDOW_MS = 3_600_000;
 const ACCOUNT_MAX_PER_IP = 12;
-const ACCOUNT_MAP_MAX = 4096;
 
 const isCritical = (m: ServerMsg): boolean => m.t !== 'snap' && m.t !== 'rigs' && m.t !== 'map' && m.t !== 'fx';
 
@@ -69,6 +80,8 @@ export class Client {
   /** Simulation steps run for this player, for tests and stats. */
   steps = 0;
   budget = 0;
+  /** The world this client is in, once it has said hello. */
+  game: Game | null = null;
   lastInputAt = 0;
   chatAt = 0;
   profileAt = -Infinity;
@@ -126,11 +139,22 @@ export class Game {
   private worldDirty = false;
   private lastSave = Date.now();
   private env!: Environment;
-  /** Per-IP timestamps of new account creations within ACCOUNT_WINDOW_MS. */
-  private createdByIp = new Map<string, number[]>();
+  /** New accounts per IP per hour. Rooms share the public world's, so a second world is no way round it. */
+  readonly accountLimit: RateWindow;
   /** Maximum new accounts allowed per IP per hour (configurable for tests). */
-  maxAccountsPerIp = ACCOUNT_MAX_PER_IP;
+  get maxAccountsPerIp(): number {
+    return this.accountLimit.max;
+  }
+  set maxAccountsPerIp(n: number) {
+    this.accountLimit.max = n;
+  }
   now: () => number = Date.now;
+  /** The private room this is (its six-letter code), or null for the public world. */
+  readonly room: string | null;
+  /** Most miners at once, or Infinity. */
+  readonly maxPlayers: number;
+  /** When this world last had nobody in it, or null while somebody is. For the room manager. */
+  emptySince: number | null = null;
 
   constructor(
     private store: Store,
@@ -138,14 +162,23 @@ export class Game {
     width = PUBLIC_WIDTH,
     seed = (Math.random() * 2 ** 31) | 0,
     readonly seasonMs = SEASON_MS,
+    extra: GameExtra = {},
   ) {
+    if (extra.now) this.now = extra.now;
+    this.room = extra.room ?? null;
+    this.maxPlayers = extra.room ? (extra.maxPlayers ?? ROOM_MAX_PLAYERS) : (extra.maxPlayers ?? Infinity);
+    this.accountLimit = extra.accountLimit ?? new RateWindow(ACCOUNT_MAX_PER_IP, ACCOUNT_WINDOW_MS);
+    this.settings = extra.settings ?? null;
     this.open(store.world(worldId) ?? store.createWorld(worldId, seed, width));
   }
+
+  /** Room settings, or null for the public world, which uses the defaults. */
+  readonly settings: RoomSettings | null;
 
   /** Load a world as stored: at start-up, and again when a new season begins. */
   private open(row: WorldRow): void {
     this.env?.detach();
-    this.world = new World(row.seed, row.width);
+    this.world = new World(row.seed, row.width, 'main', this.settings);
     this.world.applyDiffs(row.diffs);
     this.world.dirty.length = 0;
     this.season = row.season;
@@ -154,7 +187,8 @@ export class Game {
     this.played = row.played;
     this.world.dayStart = (this.now() - this.played) / 1000;
     const extra = (row.extra && typeof row.extra === 'object' ? row.extra : {}) as { market?: unknown; firsts?: unknown };
-    this.world.market = reviveMarket(extra.market);
+    // A room with the market off keeps no market at all: ore sells at list price, as it does offline.
+    this.world.market = this.world.opts.market ? reviveMarket(extra.market) : null;
     this.firsts = reviveFirsts(extra.firsts);
     this.extraDirty = false;
     this.worldDirty = false;
@@ -163,9 +197,9 @@ export class Game {
     this.env = new Environment(this.world);
   }
 
-  /** When this season ends, in ms. */
+  /** When this season ends, in ms. A room has no seasons: Infinity. */
   get ends(): number {
-    return this.started + this.seasonMs;
+    return this.room ? Infinity : this.started + this.seasonMs;
   }
 
   /** Milliseconds of days gone by. The clock only runs while somebody is online. */
@@ -211,51 +245,34 @@ export class Game {
   }
 
   private allowAccountCreate(ip: string): boolean {
-    const now = this.now();
-    const cutoff = now - ACCOUNT_WINDOW_MS;
-    const prev = this.createdByIp.get(ip);
-    const list = prev ? prev.filter((t) => t > cutoff) : [];
-    if (list.length >= this.maxAccountsPerIp) {
-      this.createdByIp.set(ip, list);
-      return false;
-    }
-    list.push(now);
-    // Refresh insertion order so eviction drops the stalest IPs first.
-    this.createdByIp.delete(ip);
-    this.createdByIp.set(ip, list);
-    if (this.createdByIp.size > ACCOUNT_MAP_MAX) {
-      for (const [k, ts] of this.createdByIp) {
-        if (ts.every((t) => t <= cutoff)) this.createdByIp.delete(k);
-        if (this.createdByIp.size <= ACCOUNT_MAP_MAX) break;
-      }
-      while (this.createdByIp.size > ACCOUNT_MAP_MAX) {
-        const oldest = this.createdByIp.keys().next().value;
-        if (oldest === undefined) break;
-        this.createdByIp.delete(oldest);
-      }
-    }
-    return true;
+    return this.accountLimit.allow(ip, this.now());
   }
 
-  private hello(c: Client, m: Extract<ClientMsg, { t: 'hello' }>): void {
-    if (c.player) return;
+  /** Check the code (or make an account) for a hello, telling the page and closing if it can't. Null means it did. */
+  authenticate(c: Client, m: Extract<ClientMsg, { t: 'hello' }>): { acc: Account; token: string } | null {
     if (m.v !== PROTOCOL_VERSION) {
       c.send({ t: 'error', code: 'version', msg: 'A new version of Permafrost is out. Refresh the page.' });
       c.sock.close(4000, 'version');
-      return;
+      return null;
     }
     let token = typeof m.token === 'string' ? m.token : '';
     let acc = token ? this.store.byToken(token) : null;
     if (token && !acc) {
       c.send({ t: 'error', code: 'token', msg: "That code doesn't match any miner." });
       c.sock.close(4002, 'token');
-      return;
+      return null;
+    }
+    // A seventh miner is turned away, but a miner already in is only replaced by their own second screen.
+    if (this.clients.size >= this.maxPlayers && !(acc && this.byAccount.has(acc.id))) {
+      c.send({ t: 'error', code: 'roomfull', msg: 'That room is full.' });
+      c.sock.close(4006, 'roomfull');
+      return null;
     }
     if (!acc) {
       if (!this.allowAccountCreate(c.ip)) {
         c.send({ t: 'error', code: 'full', msg: 'Too many new miners from your network. Try again later or use your code.' });
         c.sock.close(4004, 'rate');
-        return;
+        return null;
       }
       const created = this.store.create(cleanName(m.name) || `Miner ${100 + Math.floor(Math.random() * 900)}`, clampPaint(m.paint));
       acc = created.account;
@@ -269,6 +286,14 @@ export class Game {
         this.store.profile(acc.id, acc.name, acc.paint);
       }
     }
+    return { acc, token };
+  }
+
+  private hello(c: Client, m: Extract<ClientMsg, { t: 'hello' }>): void {
+    if (c.player) return;
+    const auth = this.authenticate(c, m);
+    if (!auth) return;
+    const { acc, token } = auth;
     const old = this.byAccount.get(acc.id);
     if (old) {
       old.send({ t: 'error', code: 'replaced', msg: 'You signed in on another screen.' });
@@ -296,12 +321,24 @@ export class Game {
     }
     this.clients.add(c);
     this.byAccount.set(c.id, c);
+    this.emptySince = null;
+    c.game = this;
     c.send({
       t: 'welcome',
       v: PROTOCOL_VERSION,
       token,
       you: c.info(),
-      world: { id: this.worldId, seed: this.world.seed, width: this.world.w, season: this.season, started: this.now() - this.dayClock(), ends: this.ends, market: this.world.market ?? {}, diffs: encodeDiffs(this.world.diffs) },
+      world: {
+        id: this.worldId,
+        seed: this.world.seed,
+        width: this.world.w,
+        season: this.season,
+        started: this.now() - this.dayClock(),
+        ...(this.room ? { room: this.room } : { ends: this.ends }),
+        market: this.world.market ?? {},
+        diffs: encodeDiffs(this.world.diffs),
+        opts: this.world.opts,
+      },
       player: p,
       peers,
       online: this.clients.size,
@@ -338,7 +375,7 @@ export class Game {
     c.send({ t: 'me', player: p });
     c.meDirty = false;
     if (res.ok) this.savePlayer(c);
-    if (res.ok && m.act.a === 'sell') {
+    if (res.ok && m.act.a === 'sell' && this.world.market) {
       // The sale moved prices for everyone.
       this.extraDirty = true;
       this.broadcast({ t: 'market', m: this.world.market ?? {} });
@@ -442,7 +479,7 @@ export class Game {
     if (now - c.boardsAt < 1000) return;
     c.boardsAt = now;
     if (!this.boardsMsg || now - this.boardsMsg.at > BOARDS_EVERY_MS) {
-      this.boardsMsg = { at: now, msg: { t: 'boards', now: standings(this.season, this.entries(), this.firsts), ends: this.ends, last: this.lastFile()?.record ?? null } };
+      this.boardsMsg = { at: now, msg: { t: 'boards', now: standings(this.season, this.entries(), this.firsts), ends: this.room ? 0 : this.ends, last: this.lastFile()?.record ?? null } };
     }
     c.send(this.boardsMsg.msg);
   }
@@ -676,6 +713,7 @@ export class Game {
     c.hearth?.env.detach();
     c.hearth = null;
     this.clients.delete(c);
+    if (!this.clients.size) this.emptySince = this.now();
     if (!this.clients.size && this.occupiedAt !== null) {
       // Last one out: the day clock stops until somebody comes back.
       this.played = this.dayClock();
@@ -707,6 +745,11 @@ export class Game {
     const state = back ? { ...p, rig: { ...p.rig, x: back.x, y: back.y, vx: 0, vy: 0, drill: null } } : p.rig.drill ? { ...p, rig: { ...p.rig, x: p.rig.drill.sx, y: p.rig.drill.sy, drill: null } } : p;
     this.store.savePlayer(c.id, this.worldId, this.season, state);
     c.hadSave = true;
+  }
+
+  /** Let go of the world's listeners before it is dropped from memory. */
+  close(): void {
+    this.env.detach();
   }
 
   save(force = false): void {

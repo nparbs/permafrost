@@ -172,7 +172,7 @@ export class Environment {
 
   private scheduleRefreeze(x: number, y: number): void {
     const w = this.world;
-    if (y < SKY) return;
+    if (y < SKY || !w.opts.refreeze) return;
     const layer = w.layerAt(x, y);
     if (layer > L.ICE) return;
     const jitter = 0.75 + hash3(x, y, w.seed + (this.n++ & 0xffff)) * 0.75;

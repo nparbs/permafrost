@@ -172,9 +172,9 @@ Day and night, in both settings:
 
 ## v0.6: Private rooms
 
-- [ ] Create a room with a 6-letter code for 2 to 6 friends: its own seed, a smaller map, saved per room
-- [ ] Room settings: map width, hazard level, refreeze on or off, and market on or off
-- [ ] The title screen offers Public World, My Rooms and Join with code
+- [x] Create a room with a 6-letter code for 2 to 6 friends: its own seed, a smaller map, saved per room (built on branch v0.6-rooms, not merged or shipped)
+- [x] Room settings: map width (80, 120 or 160), hazard level (low, normal, high), refreeze on or off, and market on or off
+- [x] The title screen offers Public World, My Rooms and Join with code; a link `/?room=CODE` opens Join
 
 ## v0.7: Polish and full release
 

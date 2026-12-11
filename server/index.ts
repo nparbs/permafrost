@@ -6,7 +6,8 @@ import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import type { ClientMsg } from '../src/net/protocol';
 import { Store } from './db';
-import { Client, Game, PUBLIC_WIDTH } from './game';
+import { Client } from './game';
+import { RoomManager } from './rooms';
 
 declare const __APP_VERSION__: string;
 
@@ -25,7 +26,10 @@ const CSP = "default-src 'self'; script-src 'self' https://static.cloudflareinsi
 
 const store = new Store(DB_FILE);
 const SEASON_DAYS = Number(process.env.SEASON_DAYS) > 0 ? Number(process.env.SEASON_DAYS) : 28;
-const game = new Game(store, 'public', PUBLIC_WIDTH, undefined, SEASON_DAYS * 86_400_000);
+const rooms = new RoomManager(store, { seasonMs: SEASON_DAYS * 86_400_000 });
+const game = rooms.pub;
+const purged = rooms.purgeIdle();
+if (purged.length) console.log(`Removed ${purged.length} idle rooms`);
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -85,7 +89,7 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse): void 
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    res.end(JSON.stringify({ ok: true, version: __APP_VERSION__, online: game.online, season: game.season, seasonEnds: new Date(game.ends).toISOString() }));
+    res.end(JSON.stringify({ ok: true, version: __APP_VERSION__, online: rooms.online, rooms: rooms.loaded, season: game.season, seasonEnds: new Date(game.ends).toISOString() }));
     return;
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -113,7 +117,7 @@ server.on('upgrade', (req, socket, head) => {
   }
   const origin = req.headers.origin ?? '';
   const ip = clientIp(req);
-  if (pathname !== '/ws' || (ALLOWED.length && !ALLOWED.includes(origin)) || (perIp.get(ip) ?? 0) >= MAX_PER_IP || wss.clients.size >= MAX_ONLINE || game.online >= MAX_ONLINE) {
+  if (pathname !== '/ws' || (ALLOWED.length && !ALLOWED.includes(origin)) || (perIp.get(ip) ?? 0) >= MAX_PER_IP || wss.clients.size >= MAX_ONLINE || rooms.online >= MAX_ONLINE) {
     socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
     socket.destroy();
     return;
@@ -166,7 +170,7 @@ server.on('upgrade', (req, socket, head) => {
       }
       if (!m || typeof m !== 'object' || typeof (m as { t?: unknown }).t !== 'string') return;
       try {
-        game.handle(c, m);
+        rooms.handle(c, m);
       } catch (e) {
         console.error('handler error', e);
       }
@@ -184,7 +188,7 @@ server.on('upgrade', (req, socket, head) => {
       const n = (perIp.get(ip) ?? 1) - 1;
       if (n > 0) perIp.set(ip, n);
       else perIp.delete(ip);
-      game.drop(c);
+      rooms.drop(c);
     });
   });
 });
@@ -200,7 +204,7 @@ setInterval(() => {
   let n = 0;
   while (acc >= TICK && n < 8) {
     try {
-      game.tick();
+      rooms.tick();
     } catch (e) {
       console.error('tick error', e);
     }
@@ -215,7 +219,7 @@ server.listen(PORT, () => {
 });
 
 const shutdown = () => {
-  game.save();
+  rooms.save();
   server.close();
   store.close();
   process.exit(0);

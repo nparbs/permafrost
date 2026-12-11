@@ -5,9 +5,11 @@ import type { HearthView } from '../sim/hearth';
 import type { Market } from '../sim/market';
 import type { Player, PlayerStats, Rig } from '../sim/player';
 import type { Input, SimEvent } from '../sim/rig';
+import type { WorldOptions } from '../sim/options';
+import type { RoomSummary, WorldChoice } from './rooms';
 
 /** Bump when old pages can't talk to a new server. They're told to refresh. */
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 7;
 
 export const packInput = (i: Input): number => (i.left ? 1 : 0) | (i.right ? 2 : 0) | (i.up ? 4 : 0) | (i.down ? 8 : 0);
 export const unpackInput = (b: number): Input => ({ left: (b & 1) > 0, right: (b & 2) > 0, up: (b & 4) > 0, down: (b & 8) > 0 });
@@ -54,6 +56,10 @@ export interface WorldInfo {
   market?: Market;
   /** Changed tiles, packed by encodeDiffs. */
   diffs: string;
+  /** Hazard, refreeze and market. Absent from a server that predates rooms: the defaults. */
+  opts?: WorldOptions;
+  /** The code of the private room this is, or absent in the public world. Rooms have no seasons, so no `ends`. */
+  room?: string;
 }
 
 /** 'hearth' is the fastest Hearth in seconds: the only board where a lower number is better. */
@@ -97,7 +103,10 @@ export interface Recap {
 }
 
 export type ClientMsg =
-  | { t: 'hello'; v: number; token?: string; name?: string; paint?: number }
+  /** `world` says which world to join; without it, the public one. */
+  | { t: 'hello'; v: number; token?: string; name?: string; paint?: number; world?: WorldChoice }
+  /** Ask which rooms this account owns or has played in. Works before a hello; the answer is `rooms`. */
+  | { t: 'myRooms'; token: string }
   /** Inputs for ticks s, s+1, ... (one per 1/60 s). */
   | { t: 'in'; s: number; i: number[] }
   | { t: 'act'; id: number; act: Action }
@@ -144,7 +153,12 @@ export type ServerMsg =
   | { t: 'find'; id: string; name: string; mineral: string; first: boolean; depth: number }
   /** The leaderboards: this season so far, and the season before if there was one. */
   | { t: 'boards'; now: Standings; ends: number; last: SeasonRecord | null }
-  | { t: 'error'; code: 'version' | 'token' | 'replaced' | 'full' | 'season'; msg: string };
+  /** The answer to `myRooms`. `max` is how many rooms one account may own. */
+  | { t: 'rooms'; rooms: RoomSummary[]; max: number }
+  | { t: 'error'; code: ErrorCode; msg: string };
+
+/** 'noroom': no such code. 'roomfull': six miners are in it. 'roomlimit': too many rooms (owned, made lately or loaded). 'badroom': the request was malformed. */
+export type ErrorCode = 'version' | 'token' | 'replaced' | 'full' | 'season' | 'noroom' | 'roomfull' | 'roomlimit' | 'badroom';
 
 /** Pack [index, tile] pairs into base64: 4 bytes each, little-endian, index << 8 | tile. */
 export function encodeDiffs(pairs: Iterable<[number, number]>): string {

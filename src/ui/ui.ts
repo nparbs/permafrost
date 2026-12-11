@@ -22,6 +22,8 @@ import { LAYERS, MINERALS } from '../sim/tiles';
 import { UPGRADES, UPGRADE_ORDER, type UpgradeKey } from '../sim/upgrades';
 import { METERS_PER_TILE, SKY as SKY_ROW, type Building } from '../sim/world';
 import { Minimap, WorldMap } from './minimap';
+import { DEFAULT_ROOM, ROOM_WIDTHS, cleanRoomCode, type RoomSettings, type RoomSummary, type WorldChoice } from '../net/rooms';
+import type { Hazard } from '../sim/options';
 
 declare const __APP_VERSION__: string;
 
@@ -154,7 +156,9 @@ interface Hooks {
   save: () => void;
   newOffline: () => void;
   continueOffline: () => void;
-  goOnline: (opts: { name: string; paint: number; token?: string }) => void;
+  goOnline: (opts: { name: string; paint: number; token?: string; world?: WorldChoice }) => void;
+  /** The rooms this browser's account owns or has played in. */
+  listRooms: () => Promise<{ rooms: RoomSummary[]; max: number }>;
   leave: () => void;
   setPaint: (paint: number) => void;
   setName: (name: string) => void;
@@ -183,6 +187,7 @@ export class UI {
   private temp: HTMLElement;
   private day: HTMLElement;
   private onlineEl: HTMLElement;
+  private roomEl: HTMLElement;
   private toasts: HTMLElement;
   private banner: HTMLElement;
   private prompt: HTMLButtonElement;
@@ -280,6 +285,7 @@ export class UI {
     this.temp = read.appendChild(el('div', 'temp'));
     this.day = read.appendChild(el('div', 'day'));
     this.onlineEl = read.appendChild(el('div', 'online'));
+    this.roomEl = read.appendChild(el('div', 'room-tag'));
     const btns = read.appendChild(el('div', 'hud-btns'));
     this.chatBtn = btns.appendChild(button('Chat', () => this.openChat(), 'menu-btn chat-btn'));
     this.chatBtn.title = 'Chat (T)';
@@ -369,30 +375,16 @@ export class UI {
     box.appendChild(el('p', 'tagline', 'Drill deep. Mind the cold. Then mind the heat.'));
     if (info.error) box.appendChild(el('p', 'title-error', esc(info.error)));
 
-    const who = box.appendChild(el('div', 'who'));
-    const name = who.appendChild(el('input', 'name-in'));
-    name.maxLength = NAME_MAX;
-    name.placeholder = 'Your name';
-    name.value = info.name;
-    name.autocomplete = 'off';
-    name.addEventListener('keydown', (e) => e.stopPropagation());
-    name.addEventListener('change', () => this.hooks.setName(cleanName(name.value)));
-    const sw = who.appendChild(el('div', 'paints'));
-    let paint = info.paint;
-    for (let i = 0; i < PAINT_COUNT; i++) {
-      const b = sw.appendChild(button('', () => {
-        paint = i;
-        sw.querySelectorAll('.paint').forEach((x, k) => x.classList.toggle('on', k === i));
-        this.hooks.setPaint(i);
-      }, `paint${i === paint ? ' on' : ''}`));
-      b.style.background = PAINTS[i];
-      b.title = 'Rig paint';
-    }
-
+    const id = this.identity(box, info);
+    const name = id.name;
+    const paintNow = () => id.paint();
     const btns = box.appendChild(el('div', 'title-btns'));
-    btns.appendChild(button('Play online', () => this.hooks.goOnline({ name: cleanName(name.value), paint }), 'primary'));
-    if (info.hasSave) btns.appendChild(button('Continue offline', () => this.hooks.continueOffline()));
-    btns.appendChild(
+    btns.appendChild(button('Public World', () => this.hooks.goOnline({ name: cleanName(name.value), paint: paintNow() }), 'primary'));
+    btns.appendChild(button('My Rooms', () => this.showRooms(info)));
+    btns.appendChild(button('Join with code', () => this.showJoin(info)));
+    const offline = box.appendChild(el('div', 'title-btns offline'));
+    if (info.hasSave) offline.appendChild(button('Continue offline', () => this.hooks.continueOffline()));
+    offline.appendChild(
       button(info.hasSave ? 'New offline game' : 'Play offline', () => {
         if (info.hasSave && !confirm('Start a new offline game? Your offline rig and cash will be lost.')) return;
         this.hooks.newOffline();
@@ -400,7 +392,7 @@ export class UI {
     );
 
     const codeRow = box.appendChild(el('details', 'code-row'));
-    codeRow.appendChild(el('summary', '', info.token ? 'Use a different code' : 'Have a code from another device?'));
+    codeRow.appendChild(el('summary', '', info.token ? 'Use a different miner code' : 'Have a miner code from another device?'));
     const form = codeRow.appendChild(el('form', 'code-form'));
     const code = form.appendChild(el('input'));
     code.placeholder = 'XXXX-XXXX-XXXX-XXXX';
@@ -415,7 +407,7 @@ export class UI {
         code.classList.add('bad');
         return;
       }
-      this.hooks.goOnline({ name: '', paint, token: t });
+      this.hooks.goOnline({ name: '', paint: paintNow(), token: t });
     });
 
     box.appendChild(
@@ -437,10 +429,172 @@ export class UI {
     box.appendChild(el('p', 'ver', `v${__APP_VERSION__}`));
   }
 
+  /** The name box and paint swatches, shared by the title and the Join screen. */
+  private identity(box: HTMLElement, info: TitleInfo): { name: HTMLInputElement; paint: () => number } {
+    const who = box.appendChild(el('div', 'who'));
+    const name = who.appendChild(el('input', 'name-in'));
+    name.maxLength = NAME_MAX;
+    name.placeholder = 'Your name';
+    name.value = info.name;
+    name.autocomplete = 'off';
+    name.addEventListener('keydown', (e) => e.stopPropagation());
+    name.addEventListener('change', () => {
+      info.name = cleanName(name.value);
+      this.hooks.setName(info.name);
+    });
+    const sw = who.appendChild(el('div', 'paints'));
+    let paint = info.paint;
+    for (let i = 0; i < PAINT_COUNT; i++) {
+      const b = sw.appendChild(button('', () => {
+        paint = info.paint = i;
+        sw.querySelectorAll('.paint').forEach((x, k) => x.classList.toggle('on', k === i));
+        this.hooks.setPaint(i);
+      }, `paint${i === paint ? ' on' : ''}`));
+      b.style.background = PAINTS[i];
+      b.title = 'Rig paint';
+    }
+    return { name, paint: () => paint };
+  }
+
+  /** A fresh title overlay for one of the room screens: a heading and a box to fill. */
+  private roomScreen(heading: string, error?: string): HTMLElement {
+    this.titleOpen = true;
+    this.root.classList.add('title-on');
+    this.title.classList.remove('hidden');
+    this.title.innerHTML = '';
+    const box = this.title.appendChild(el('div', 'title-box room-box'));
+    box.appendChild(el('h2', 'room-h', esc(heading)));
+    if (error) box.appendChild(el('p', 'title-error', esc(error)));
+    return box;
+  }
+
+  private settingsLine(s: RoomSettings): string {
+    const cap = (h: string) => h[0].toUpperCase() + h.slice(1);
+    return `${s.width} wide · ${cap(s.hazard)} hazard · Refreeze ${s.refreeze ? 'on' : 'off'} · Market ${s.market ? 'on' : 'off'}`;
+  }
+
+  /** The rooms this miner made or played in, with Join and Create. */
+  showRooms(info: TitleInfo, error?: string): void {
+    const box = this.roomScreen('My Rooms', error);
+    const list = box.appendChild(el('div', 'room-list'));
+    const foot = box.appendChild(el('div', 'title-btns'));
+    const back = button('Back', () => this.showTitle(info));
+    const load = info.token ? this.hooks.listRooms() : Promise.resolve({ rooms: [] as RoomSummary[], max: 3 });
+    list.appendChild(el('p', 'note', 'Looking for your rooms…'));
+    foot.appendChild(back);
+    void load.then(
+      ({ rooms, max }) => {
+        if (!this.title.contains(list)) return;
+        list.innerHTML = '';
+        if (!rooms.length) list.appendChild(el('p', 'note', 'No rooms yet. Make one and send the code to your friends, or join one with a code.'));
+        for (const r of rooms) {
+          const row = list.appendChild(el('div', 'room-row'));
+          const text = row.appendChild(el('div', 'room-text'));
+          text.appendChild(el('b', 'room-code', `${r.code}${r.owner ? ' ★' : ''}`));
+          text.appendChild(el('small', '', `${this.settingsLine(r.settings)}${r.online ? ` · ${r.online} online` : ''}`));
+          row.appendChild(button('Join', () => this.hooks.goOnline({ name: info.name, paint: info.paint, world: { join: r.code } }), 'primary'));
+        }
+        const owned = rooms.filter((r) => r.owner).length;
+        const create = button(owned >= max ? `Create room (${max} of ${max} used)` : 'Create room', () => this.showCreate(info), '', owned >= max);
+        foot.insertBefore(create, back);
+      },
+      (e) => {
+        if (!this.title.contains(list)) return;
+        list.innerHTML = '';
+        list.appendChild(el('p', 'title-error', esc(e instanceof Error ? e.message : String(e))));
+      },
+    );
+  }
+
+  /** Type a room code (or paste a link) and go in. */
+  showJoin(info: TitleInfo, code = '', error?: string): void {
+    const box = this.roomScreen('Join with code', error);
+    const id = this.identity(box, info);
+    const form = box.appendChild(el('form', 'code-form join-form'));
+    const input = form.appendChild(el('input', 'room-in'));
+    input.placeholder = 'ABCDEF';
+    input.value = code;
+    input.autocomplete = 'off';
+    input.autocapitalize = 'characters';
+    input.spellcheck = false;
+    input.addEventListener('keydown', (e) => e.stopPropagation());
+    const go = () => {
+      // A pasted link works too: take what follows room=.
+      const raw = input.value.match(/room=([A-Za-z]+)/)?.[1] ?? input.value;
+      const c = cleanRoomCode(raw);
+      if (!c) {
+        input.classList.add('bad');
+        return;
+      }
+      this.hooks.goOnline({ name: cleanName(id.name.value), paint: id.paint(), world: { join: c } });
+    };
+    form.appendChild(button('Join', () => form.requestSubmit(), 'primary'));
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      go();
+    });
+    const foot = box.appendChild(el('div', 'title-btns'));
+    foot.appendChild(button('Back', () => this.showTitle(info)));
+    if (!code) setTimeout(() => input.focus(), 0);
+  }
+
+  /** Choose a map width, hazard level, refreeze and market, then make the room. */
+  showCreate(info: TitleInfo): void {
+    const box = this.roomScreen('Create a room');
+    const s: RoomSettings = { ...DEFAULT_ROOM };
+    const seg = <V extends string | number | boolean>(label: string, opts: [V, string][], get: () => V, set: (v: V) => void) => {
+      const row = box.appendChild(el('div', 'seg-row'));
+      row.appendChild(el('span', 'seg-label', label));
+      const group = row.appendChild(el('div', 'seg'));
+      opts.forEach(([v, text]) => {
+        const b = group.appendChild(button(text, () => {
+          set(v);
+          group.querySelectorAll('.btn').forEach((x, k) => x.classList.toggle('primary', opts[k][0] === get()));
+        }, v === get() ? 'primary' : ''));
+        b.tabIndex = -1;
+      });
+    };
+    const names: Record<number, string> = { 80: 'Small 80', 120: 'Medium 120', 160: 'Large 160' };
+    seg('Map width', ROOM_WIDTHS.map((w) => [w, names[w]] as [number, string]), () => s.width, (v) => (s.width = v));
+    seg<Hazard>('Hazards', [['low', 'Low'], ['normal', 'Normal'], ['high', 'High']], () => s.hazard, (v) => (s.hazard = v));
+    seg('Tunnels refreeze', [[true, 'On'], [false, 'Off']], () => s.refreeze, (v) => (s.refreeze = v));
+    seg('Ore market', [[true, 'On'], [false, 'Off']], () => s.market, (v) => (s.market = v));
+    box.appendChild(el('p', 'note', 'Hazards: gas, boulders, vents and magma. Market off: ore always sells at list price.'));
+    const foot = box.appendChild(el('div', 'title-btns'));
+    foot.appendChild(button('Create room', () => this.hooks.goOnline({ name: info.name, paint: info.paint, world: { create: { ...s } } }), 'primary'));
+    foot.appendChild(button('Back', () => this.showRooms(info)));
+  }
+
+  /** The new room's code, big, with a link to send. The game starts when the miner taps Start. */
+  showRoomCode(code: string, settings: RoomSettings | null, start: () => void): void {
+    const box = this.roomScreen('Room ready');
+    const link = `${location.origin}/?room=${code}`;
+    box.appendChild(el('div', 'room-big', esc(code)));
+    box.appendChild(el('p', 'note', 'Send this code or link to up to 5 friends.'));
+    const input = box.appendChild(el('input', 'link-in'));
+    input.readOnly = true;
+    input.value = link;
+    input.addEventListener('keydown', (e) => e.stopPropagation());
+    input.addEventListener('focus', () => input.select());
+    const copy = button('Copy link', () => {
+      const ok = () => this.toast('Link copied', 'good', 1400);
+      const fallback = () => {
+        input.focus();
+        input.select();
+        this.toast('Select the link and copy it', 'warn', 2200);
+      };
+      if (navigator.clipboard) void navigator.clipboard.writeText(link).then(ok).catch(fallback);
+      else fallback();
+    });
+    if (settings) box.appendChild(el('p', 'note', esc(this.settingsLine(settings))));
+    const foot = box.appendChild(el('div', 'title-btns'));
+    foot.appendChild(copy);
+    foot.appendChild(button('Start digging', start, 'primary'));
+  }
+
   showConnecting(): void {
     this.title.querySelectorAll<HTMLButtonElement>('.btn').forEach((b) => (b.disabled = true));
-    const p = this.title.querySelector('.title-btns .primary');
-    if (p) p.textContent = 'Connecting…';
+    this.title.querySelector('.title-box')?.appendChild(el('p', 'note', 'Connecting…'));
   }
 
   hideTitle(): void {
@@ -519,6 +673,7 @@ export class UI {
       this.day.className = dayCls;
     }
     this.setText(this.onlineEl, this.s.online ? `● ${this.s.onlineCount()} online` : 'Offline');
+    this.setText(this.roomEl, this.s.room() ? `Room ${this.s.room()}` : '');
     if (r.cold !== hc.cold) {
       hc.cold = r.cold;
       this.root.classList.toggle('cold', r.cold);
@@ -901,12 +1056,17 @@ export class UI {
     const box = el('div', 'pnl');
     const info = this.s.boards();
     const se = this.s.season();
-    if (!info || !se) {
+    const room = this.s.room();
+    if (!info || (!se && !room)) {
       box.appendChild(el('p', 'empty-note', 'Radioing the station for the standings…'));
       return box;
     }
-    const left = se.ends - this.s.world.time * 1000;
-    box.appendChild(el('p', '', `<b>Season ${se.n}</b> · ${left > 0 ? `${timeLeft(left)} left` : 'ending now'} · ${info.now.miners} ${info.now.miners === 1 ? 'miner' : 'miners'}`));
+    const miners = `${info.now.miners} ${info.now.miners === 1 ? 'miner' : 'miners'}`;
+    if (room) box.appendChild(el('p', '', `<b>Room ${room}</b> · this room only · ${miners}`));
+    else {
+      const left = se!.ends - this.s.world.time * 1000;
+      box.appendChild(el('p', '', `<b>Season ${se!.n}</b> · ${left > 0 ? `${timeLeft(left)} left` : 'ending now'} · ${miners}`));
+    }
     const tabs = box.appendChild(el('div', 'row tabs'));
     const tab = (key: typeof this.boardTab, label: string) =>
       tabs.appendChild(button(label, () => {
@@ -937,7 +1097,7 @@ export class UI {
       const grid = box.appendChild(el('div', 'boards'));
       for (const k of BOARD_KEYS) grid.appendChild(this.boardTable(st, k, this.boardTab === 'now' ? { v: k === 'hearth' ? Math.round(stats.hearthBest ?? 0) : Math.floor(stats[k] ?? 0), rank: 0 } : undefined));
       box.appendChild(
-        el('p', 'note', this.boardTab === 'last' ? `How season ${info.last!.season} ended.` : 'When the season ends, the map is regenerated and rigs, cash and upgrades start over. The final boards are kept.'),
+        el('p', 'note', this.boardTab === 'last' ? `How season ${info.last!.season} ended.` : room ? 'These boards are for this room only. A room has no seasons, so nothing resets.' : 'When the season ends, the map is regenerated and rigs, cash and upgrades start over. The final boards are kept.'),
       );
     }
     this.confirm = () => this.closePanel();
@@ -1374,6 +1534,14 @@ export class UI {
         this.hooks.setQuality(quality() === 'high' ? 'low' : 'high');
         this.rerender();
       }, 'wide'));
+      if (this.s.room()) {
+        const code = this.s.room()!;
+        const row = box.appendChild(el('div', 'code-show'));
+        row.appendChild(el('p', '', `Room: <b>${code}</b>`));
+        row.appendChild(button('Copy link', () => {
+          void navigator.clipboard?.writeText(`${location.origin}/?room=${code}`).then(() => this.toast('Link copied', 'good', 1400)).catch(() => {});
+        }));
+      }
       if (this.s.online && this.code) {
         const c = prettyCode(this.code);
         const row = box.appendChild(el('div', 'code-show'));

@@ -2,6 +2,7 @@
 // Generation is per tile and order-free, so a server can build it in chunks later.
 
 import { fbm, hash3, valueNoise } from './rng';
+import { HAZARD_SCALE, withDefaults, type WorldOptions } from './options';
 import type { Market } from './market';
 import { LOGS } from './story';
 import { LAYERS, L, MINERALS, MINERAL_BASE, MINERAL_INDEX, T, type Mineral } from './tiles';
@@ -101,6 +102,9 @@ const MELT_CHANCE = 0.011;
 
 export class World {
   readonly seed: number;
+  /** Hazard level, refreeze and market (see options.ts). The defaults are the public world. */
+  readonly opts: WorldOptions;
+  private readonly hz: { chance: number; magma: number };
   readonly w: number;
   readonly h = WORLD_H;
   readonly tiles: Uint8Array;
@@ -133,7 +137,10 @@ export class World {
     width: number,
     /** 'hearth' builds the Hearth arena instead of the dig site. */
     readonly kind: WorldKind = 'main',
+    opts?: Partial<WorldOptions> | null,
   ) {
+    this.opts = withDefaults(opts);
+    this.hz = HAZARD_SCALE[this.opts.hazard];
     this.seed = seed | 0;
     this.w = width;
     this.tiles = new Uint8Array(width * WORLD_H);
@@ -265,15 +272,15 @@ export class World {
       }
     }
 
-    if (layer >= L.BASALT && valueNoise(x / 5, d / 2.5, seed + 303) > 0.83 - (d - 340) * 0.0003) return T.MAGMA;
-    if (d > 40 && hash3(x, y, seed + 404) < BOULDER_CHANCE[layer]) return T.BOULDER;
-    if (d > 140 && hash3(x, y, seed + 505) < 0.006) return T.GAS;
+    if (layer >= L.BASALT && valueNoise(x / 5, d / 2.5, seed + 303) > 0.83 - (d - 340) * 0.0003 + this.hz.magma) return T.MAGMA;
+    if (d > 40 && hash3(x, y, seed + 404) < BOULDER_CHANCE[layer] * this.hz.chance) return T.BOULDER;
+    if (d > 140 && hash3(x, y, seed + 505) < 0.006 * this.hz.chance) return T.GAS;
     if (layer === L.ICE) {
       // Slabs hang over the ice caverns; meltwater pockets (fuel) sit through the glacier.
       if (d > 12 && this.iceCave(x, d + 1) && hash3(x, y, seed + 808) < 0.45) return T.SLAB;
       if (d > 32 && hash3(x, y, seed + 909) < MELT_CHANCE) return T.MELT;
     }
-    if (layer === L.BASALT && hash3(x, y, seed + 1010) < 0.007) return T.VENT;
+    if (layer === L.BASALT && hash3(x, y, seed + 1010) < 0.007 * this.hz.chance) return T.VENT;
 
     const roll = hash3(x, y, seed + 606);
     const vein = valueNoise(x / 3, d / 3, seed + 707) > 0.6 ? 2.5 : 0.5;

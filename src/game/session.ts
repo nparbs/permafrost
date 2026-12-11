@@ -104,6 +104,8 @@ export interface GameSession {
   readonly sosSent: boolean;
   /** Hand a Fuel Cell to the stalled miner `id` (online). */
   aid(id: string): void;
+  /** The code of the private room this is, or null in the public world and offline. Rooms have no seasons. */
+  room(): string | null;
   /** Online: this season's number and when it ends, in ms on the world's clock. Null offline. */
   season(): { n: number; ends: number } | null;
   /** The leaderboards as last received, or null. Call askBoards() to fetch them; a 'boards' event follows. */
@@ -254,6 +256,9 @@ export class LocalSession implements GameSession {
   aid(): void {}
   readonly recap = null;
   season(): null {
+    return null;
+  }
+  room(): null {
     return null;
   }
   boards(): null {

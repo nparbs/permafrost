@@ -26,6 +26,17 @@ export interface WorldRow {
   extra: unknown;
 }
 
+export interface RoomRow {
+  code: string;
+  owner: string;
+  /** As stored: validate with cleanSettings before use. */
+  settings: unknown;
+  created: number;
+  lastActive: number;
+}
+
+type RawRoom = { code: string; owner: string; settings: string; created: number; last_active: number };
+
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 /** 16 characters from a 32-letter alphabet: 80 bits, easy to type on a phone. */
@@ -88,6 +99,16 @@ export class Store {
     loadPlayer: StatementSync;
     savePlayer: StatementSync;
     count: StatementSync;
+    createRoom: StatementSync;
+    room: StatementSync;
+    touchRoom: StatementSync;
+    ownedRooms: StatementSync;
+    myRooms: StatementSync;
+    idleRooms: StatementSync;
+    delRoom: StatementSync;
+    delRoomWorld: StatementSync;
+    delRoomPlayers: StatementSync;
+    delRoomSeasons: StatementSync;
   };
 
   constructor(file: string) {
@@ -120,6 +141,14 @@ export class Store {
         PRIMARY KEY (account, world)
       );
       CREATE INDEX IF NOT EXISTS idx_players_world_season ON players(world, season);
+      CREATE TABLE IF NOT EXISTS rooms (
+        code TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        settings TEXT NOT NULL,
+        created INTEGER NOT NULL,
+        last_active INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_rooms_owner ON rooms(owner);
       CREATE TABLE IF NOT EXISTS seasons (
         world TEXT NOT NULL,
         season INTEGER NOT NULL,
@@ -156,6 +185,18 @@ export class Store {
       loadPlayer: this.db.prepare('SELECT state, season FROM players WHERE account = ? AND world = ?'),
       savePlayer: this.db.prepare('INSERT INTO players (account, world, season, state, updated) VALUES (?, ?, ?, ?, ?) ON CONFLICT(account, world) DO UPDATE SET season = excluded.season, state = excluded.state, updated = excluded.updated'),
       count: this.db.prepare('SELECT COUNT(*) AS n FROM accounts'),
+      createRoom: this.db.prepare('INSERT INTO rooms (code, owner, settings, created, last_active) VALUES (?, ?, ?, ?, ?)'),
+      room: this.db.prepare('SELECT code, owner, settings, created, last_active FROM rooms WHERE code = ?'),
+      touchRoom: this.db.prepare('UPDATE rooms SET last_active = ? WHERE code = ?'),
+      ownedRooms: this.db.prepare('SELECT COUNT(*) AS n FROM rooms WHERE owner = ?'),
+      myRooms: this.db.prepare(
+        "SELECT code, owner, settings, created, last_active FROM rooms WHERE owner = ? OR EXISTS (SELECT 1 FROM players p WHERE p.account = ? AND p.world = 'room:' || rooms.code) ORDER BY last_active DESC LIMIT 50",
+      ),
+      idleRooms: this.db.prepare('SELECT code FROM rooms WHERE last_active < ?'),
+      delRoom: this.db.prepare('DELETE FROM rooms WHERE code = ?'),
+      delRoomWorld: this.db.prepare('DELETE FROM worlds WHERE id = ?'),
+      delRoomPlayers: this.db.prepare('DELETE FROM players WHERE world = ?'),
+      delRoomSeasons: this.db.prepare('DELETE FROM seasons WHERE world = ?'),
     };
   }
 
@@ -268,6 +309,52 @@ export class Store {
 
   count(): number {
     return (this.stmts.count.get() as { n: number }).n;
+  }
+
+  // ---------------------------------------------------------------- private rooms
+
+  createRoom(code: string, owner: string, settings: unknown): RoomRow {
+    const now = Date.now();
+    this.stmts.createRoom.run(code, owner, JSON.stringify(settings), now, now);
+    return { code, owner, settings, created: now, lastActive: now };
+  }
+
+  private roomRow(r: RawRoom): RoomRow {
+    return { code: r.code, owner: r.owner, settings: parse(r.settings), created: r.created, lastActive: r.last_active };
+  }
+
+  room(code: string): RoomRow | null {
+    const r = this.stmts.room.get(code) as RawRoom | undefined;
+    return r ? this.roomRow(r) : null;
+  }
+
+  touchRoom(code: string, at = Date.now()): void {
+    this.stmts.touchRoom.run(at, code);
+  }
+
+  /** How many rooms this account made. */
+  roomsOwned(owner: string): number {
+    return (this.stmts.ownedRooms.get(owner) as { n: number }).n;
+  }
+
+  /** Rooms this account made or has a rig in, most recently used first. */
+  roomsOf(account: string): RoomRow[] {
+    return (this.stmts.myRooms.all(account, account) as RawRoom[]).map((r) => this.roomRow(r));
+  }
+
+  /** Delete every room nobody has used since `before` (ms), with its map, rigs and boards. Returns the codes. */
+  deleteIdleRooms(before: number, keep: (code: string) => boolean = () => false): string[] {
+    const codes = (this.stmts.idleRooms.all(before) as { code: string }[]).map((r) => r.code).filter((c) => !keep(c));
+    this.transaction(() => {
+      for (const c of codes) {
+        const id = 'room:' + c;
+        this.stmts.delRoomPlayers.run(id);
+        this.stmts.delRoomSeasons.run(id);
+        this.stmts.delRoomWorld.run(id);
+        this.stmts.delRoom.run(c);
+      }
+    });
+    return codes;
   }
 
   close(): void {
